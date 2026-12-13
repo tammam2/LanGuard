@@ -87,23 +87,26 @@ pub fn spawn_smart_auth_and_traffic_monitor(state: AppState, app: AppHandle) {
                     let mut emit_prompt = false;
                     let event_snapshot = {
                         let mut s = state.inner.write().await;
-                        let entry = s.blocked_apps.entry(key.clone()).or_insert_with(|| BlockedAppEvent {
-                            id: Uuid::new_v4().to_string(),
-                            app_name: name.clone(),
-                            app_path: path_str.clone(),
-                            is_known_launcher: true,
-                            launcher_label: Some(label.to_string()),
-                            blocked_count: 1,
-                            last_seen_unix: now,
-                        });
-                        entry.blocked_count += 1;
-                        entry.last_seen_unix = now;
+                        let snapshot = {
+                            let entry = s.blocked_apps.entry(key.clone()).or_insert_with(|| BlockedAppEvent {
+                                id: Uuid::new_v4().to_string(),
+                                app_name: name.clone(),
+                                app_path: path_str.clone(),
+                                is_known_launcher: true,
+                                launcher_label: Some(label.to_string()),
+                                blocked_count: 1,
+                                last_seen_unix: now,
+                            });
+                            entry.blocked_count += 1;
+                            entry.last_seen_unix = now;
+                            entry.clone()
+                        };
                         s.traffic.total_blocked_attempts += 1;
                         if !prompted_launchers.contains(&key) {
                             prompted_launchers.insert(key);
                             emit_prompt = true;
                         }
-                        entry.clone()
+                        snapshot
                     };
 
                     if emit_prompt {
@@ -124,17 +127,19 @@ pub fn spawn_smart_auth_and_traffic_monitor(state: AppState, app: AppHandle) {
                             .unwrap_or_else(|| path_str.clone());
                         let label = identify_known_launcher(&app_name);
                         let key = path_str.to_lowercase();
-                        let entry = s.blocked_apps.entry(key).or_insert_with(|| BlockedAppEvent {
-                            id: Uuid::new_v4().to_string(),
-                            app_name,
-                            app_path: path_str.clone(),
-                            is_known_launcher: label.is_some(),
-                            launcher_label: label.map(|l| l.to_string()),
-                            blocked_count: 0,
-                            last_seen_unix: now,
-                        });
-                        entry.blocked_count += 1;
-                        entry.last_seen_unix = now;
+                        {
+                            let entry = s.blocked_apps.entry(key).or_insert_with(|| BlockedAppEvent {
+                                id: Uuid::new_v4().to_string(),
+                                app_name,
+                                app_path: path_str.clone(),
+                                is_known_launcher: label.is_some(),
+                                launcher_label: label.map(|l| l.to_string()),
+                                blocked_count: 0,
+                                last_seen_unix: now,
+                            });
+                            entry.blocked_count += 1;
+                            entry.last_seen_unix = now;
+                        }
                         s.traffic.total_blocked_attempts += 1;
                     }
                 }
