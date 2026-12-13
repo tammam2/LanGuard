@@ -32,7 +32,6 @@ anyhow = "1"
 dirs = "5"
 
 [profile.release]
-panic = "abort"
 codegen-units = 1
 lto = true
 opt-level = "s"
