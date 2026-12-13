@@ -14,15 +14,17 @@ pub type BOOL = i32;
 pub const RPC_C_AUTHN_WINNT: UINT32 = 10;
 pub const FWPM_SESSION_FLAG_DYNAMIC: UINT32 = 0x0000_0001;
 
+// Exact FWP_DATA_TYPE enum values from Windows SDK fwptypes.h
 pub const FWP_EMPTY: UINT32 = 0;
 pub const FWP_UINT8: UINT32 = 1;
-pub const FWP_BYTE_BLOB_TYPE: UINT32 = 13;
-pub const FWP_V4_ADDR_MASK: UINT32 = 16;
+pub const FWP_BYTE_BLOB_TYPE: UINT32 = 12;
+pub const FWP_V4_ADDR_MASK: UINT32 = 0x0000_0100;
 
 pub const FWP_MATCH_EQUAL: UINT32 = 0;
 
-pub const FWP_ACTION_BLOCK: UINT32 = 0x0000_0001;
-pub const FWP_ACTION_PERMIT: UINT32 = 0x0000_0002;
+// Exact FWP_ACTION_TYPE values (must include FWP_ACTION_FLAG_TERMINATING = 0x1000)
+pub const FWP_ACTION_BLOCK: UINT32 = 0x0000_1001;
+pub const FWP_ACTION_PERMIT: UINT32 = 0x0000_1002;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
