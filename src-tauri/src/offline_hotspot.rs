@@ -22,7 +22,6 @@ pub async fn start_offline_hotspot(
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         let safe_ssid = ssid.replace('\'', "''");

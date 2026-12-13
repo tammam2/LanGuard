@@ -73,7 +73,7 @@ pub fn spawn_smart_auth_and_traffic_monitor(state: AppState, app: AppHandle) {
             }
 
             // Detect running launchers that may need a Smart Auth Peek while blocked
-            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::All);
             let now = Utc::now().timestamp();
             for proc in sys.processes().values() {
                 let name = proc.name().to_string_lossy().to_string();
@@ -145,7 +145,6 @@ pub fn spawn_smart_auth_and_traffic_monitor(state: AppState, app: AppHandle) {
 
 #[cfg(windows)]
 async fn poll_recent_wfp_drops() -> Option<Vec<String>> {
-    use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let script = r#"

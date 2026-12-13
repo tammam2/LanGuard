@@ -23,7 +23,6 @@ fn recovery_file_path() -> PathBuf {
 
 #[cfg(windows)]
 async fn run_powershell(script: &str) -> Result<String> {
-    use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let out = tokio::process::Command::new("powershell")
@@ -48,7 +47,6 @@ async fn run_powershell(_script: &str) -> Result<String> {
 pub async fn get_current_ssid() -> Option<String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let out = tokio::process::Command::new("netsh")
             .args(["wlan", "show", "interfaces"])

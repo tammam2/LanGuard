@@ -58,9 +58,8 @@ pub fn hash_pin(pin: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Apply an InternetPolicy locally to the WFP engine and schedule automatic re-block
-/// if the policy has a timer (`until_unix`).
-pub async fn apply_local_policy(state: &AppState, policy: InternetPolicy) -> Result<()> {
+/// Non-recursive helper that applies an InternetPolicy immediately to WFP + AppState.
+async fn apply_local_policy_now(state: &AppState, policy: InternetPolicy) -> Result<()> {
     {
         let mut wfp = state.wfp.lock().await;
         match &policy {
@@ -83,6 +82,22 @@ pub async fn apply_local_policy(state: &AppState, policy: InternetPolicy) -> Res
         }
     }
 
+    {
+        let mut s = state.inner.write().await;
+        s.policy = policy.clone();
+        s.data_blocker_active = !matches!(
+            policy,
+            InternetPolicy::FullInternet | InternetPolicy::TimedPeek { .. }
+        );
+        s.traffic.data_blocker_active = s.data_blocker_active;
+    }
+
+    Ok(())
+}
+
+/// Apply an InternetPolicy locally to the WFP engine and schedule automatic re-block
+/// if the policy has a timer (`until_unix`).
+pub async fn apply_local_policy(state: &AppState, policy: InternetPolicy) -> Result<()> {
     let now = Utc::now().timestamp();
     let expiry = match &policy {
         InternetPolicy::TimedPeek { until_unix, .. } => Some(*until_unix),
@@ -90,12 +105,7 @@ pub async fn apply_local_policy(state: &AppState, policy: InternetPolicy) -> Res
         _ => None,
     };
 
-    {
-        let mut s = state.inner.write().await;
-        s.policy = policy.clone();
-        s.data_blocker_active = !matches!(policy, InternetPolicy::FullInternet | InternetPolicy::TimedPeek { .. });
-        s.traffic.data_blocker_active = s.data_blocker_active;
-    }
+    apply_local_policy_now(state, policy).await?;
 
     if let Some(until) = expiry {
         let wait_secs = (until - now).max(1) as u64;
@@ -106,12 +116,15 @@ pub async fn apply_local_policy(state: &AppState, policy: InternetPolicy) -> Res
                 let s = st.inner.read().await;
                 match &s.policy {
                     InternetPolicy::TimedPeek { until_unix, .. } => *until_unix == until,
-                    InternetPolicy::AppWhitelist { until_unix: Some(u), .. } => *u == until,
+                    InternetPolicy::AppWhitelist {
+                        until_unix: Some(u),
+                        ..
+                    } => *u == until,
                     _ => false,
                 }
             };
             if should_revert {
-                let _ = apply_local_policy(&st, InternetPolicy::BlockAll).await;
+                let _ = apply_local_policy_now(&st, InternetPolicy::BlockAll).await;
             }
         });
     }
@@ -168,7 +181,9 @@ async fn handle_host_client(
                 (
                     s.role == RoomRole::Host,
                     s.room_pin.clone(),
-                    s.room_name.clone().unwrap_or_else(|| "LanGuard Room".to_string()),
+                    s.room_name
+                        .clone()
+                        .unwrap_or_else(|| "LanGuard Room".to_string()),
                 )
             };
             if !is_host {
@@ -191,7 +206,9 @@ async fn handle_host_client(
                 room_name,
                 policy: InternetPolicy::BlockAll,
             })?;
-            write_half.write_all(format!("{}\n", ok_msg).as_bytes()).await?;
+            write_half
+                .write_all(format!("{}\n", ok_msg).as_bytes())
+                .await?;
             (peer_id, username, hostname)
         }
         _ => return Ok(()),
@@ -200,24 +217,28 @@ async fn handle_host_client(
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     {
         let mut s = state.inner.write().await;
+        let current_room = s.room_name.clone();
         s.client_policy_txs.insert(peer_id.clone(), tx);
         let now = Utc::now().timestamp();
-        let entry = s.peers.entry(peer_id.clone()).or_insert_with(|| crate::models::PeerInfo {
-            peer_id: peer_id.clone(),
-            username: username.clone(),
-            hostname: hostname.clone(),
-            ip: peer_ip.clone(),
-            role: RoomRole::Client,
-            room_name: s.room_name.clone(),
-            ping_ms: None,
-            jitter_ms: None,
-            packet_loss_pct: 0.0,
-            data_blocked: true,
-            policy: InternetPolicy::BlockAll,
-            active_games: Vec::new(),
-            last_seen_unix: now,
-            connected_to_host: true,
-        });
+        let entry = s
+            .peers
+            .entry(peer_id.clone())
+            .or_insert_with(|| crate::models::PeerInfo {
+                peer_id: peer_id.clone(),
+                username: username.clone(),
+                hostname: hostname.clone(),
+                ip: peer_ip.clone(),
+                role: RoomRole::Client,
+                room_name: current_room,
+                ping_ms: None,
+                jitter_ms: None,
+                packet_loss_pct: 0.0,
+                data_blocked: true,
+                policy: InternetPolicy::BlockAll,
+                active_games: Vec::new(),
+                last_seen_unix: now,
+                connected_to_host: true,
+            });
         entry.connected_to_host = true;
         entry.policy = InternetPolicy::BlockAll;
         entry.data_blocked = true;
@@ -225,7 +246,11 @@ async fn handle_host_client(
 
     let write_task = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            if write_half.write_all(format!("{}\n", msg).as_bytes()).await.is_err() {
+            if write_half
+                .write_all(format!("{}\n", msg).as_bytes())
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -302,7 +327,9 @@ pub async fn join_host_room(
         pin_hash: hash_pin(&pin),
     };
     let auth_json = serde_json::to_string(&auth)?;
-    write_half.write_all(format!("{}\n", auth_json).as_bytes()).await?;
+    write_half
+        .write_all(format!("{}\n", auth_json).as_bytes())
+        .await?;
 
     let mut line = String::new();
     let n = reader.read_line(&mut line).await?;
@@ -331,7 +358,11 @@ pub async fn join_host_room(
 
     let write_task = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            if write_half.write_all(format!("{}\n", msg).as_bytes()).await.is_err() {
+            if write_half
+                .write_all(format!("{}\n", msg).as_bytes())
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -362,10 +393,13 @@ pub async fn join_host_room(
                                         let _ = apply_local_policy(&st_loop, p).await;
                                     }
                                 }
-                                let _ = app.emit("access-decision", serde_json::json!({
-                                    "approved": approved,
-                                    "note": note
-                                }));
+                                let _ = app.emit(
+                                    "access-decision",
+                                    serde_json::json!({
+                                        "approved": approved,
+                                        "note": note
+                                    }),
+                                );
                             }
                             ControlMsg::Kick { reason } => {
                                 let _ = app.emit("room-kicked", reason);
@@ -379,7 +413,7 @@ pub async fn join_host_room(
         }
         write_task.abort();
         // Dead-man's switch: disconnecting from Host automatically restores internet!
-        let _ = apply_local_policy(&st_loop, InternetPolicy::FullInternet).await;
+        let _ = apply_local_policy_now(&st_loop, InternetPolicy::FullInternet).await;
         let mut s = st_loop.inner.write().await;
         s.role = RoomRole::Standalone;
         s.room_name = None;
@@ -390,7 +424,11 @@ pub async fn join_host_room(
     Ok(room_name)
 }
 
-pub async fn push_policy_to_peer(state: &AppState, peer_id: &str, policy: InternetPolicy) -> Result<()> {
+pub async fn push_policy_to_peer(
+    state: &AppState,
+    peer_id: &str,
+    policy: InternetPolicy,
+) -> Result<()> {
     let payload = serde_json::to_string(&ControlMsg::SetPolicy {
         policy: policy.clone(),
     })?;
