@@ -1,4 +1,5 @@
-use crate::models::{ActiveGameServer, InternetPolicy, PeerInfo, RoomRole};
+use crate::lan_fixer::refresh_adapters_in_state;
+use crate::models::{ActiveGameServer, PeerInfo};
 use crate::state::AppState;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -16,10 +17,8 @@ struct DiscoveryBeacon {
     peer_id: String,
     username: String,
     hostname: String,
-    role: RoomRole,
-    room_name: Option<String>,
+    local_ip: String,
     data_blocked: bool,
-    policy: InternetPolicy,
     active_games: Vec<ActiveGameServer>,
     version: String,
 }
@@ -44,28 +43,121 @@ const KNOWN_GAME_PORTS: &[(&str, u16, &str)] = &[
     ("Unreal / Satisfactory", 7777, "UDP"),
 ];
 
-fn create_reusable_udp(port: u16) -> anyhow::Result<UdpSocket> {
+fn create_reusable_udp(bind_ip: Ipv4Addr, port: u16) -> anyhow::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
     socket.set_broadcast(true)?;
     socket.set_nonblocking(true)?;
-    let addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
+    let addr = SocketAddrV4::new(bind_ip, port);
     socket.bind(&addr.into())?;
     let std_sock: std::net::UdpSocket = socket.into();
     Ok(UdpSocket::from_std(std_sock)?)
 }
 
+/// Compute directed subnet broadcast IPv4 (e.g. 192.168.43.15 / 24 -> 192.168.43.255)
+/// so broadcasts go strictly out the real Wi-Fi/Ethernet interface and bypass Radmin/ProtonVPN.
+pub fn compute_subnet_broadcast(ip_str: &str, prefix: u8) -> Option<Ipv4Addr> {
+    let ip: Ipv4Addr = ip_str.parse().ok()?;
+    let ip_u32 = u32::from(ip);
+    let mask = if prefix == 0 {
+        0u32
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        !0u32 << (32 - prefix)
+    };
+    Some(Ipv4Addr::from(ip_u32 | !mask))
+}
+
+/// Send one discovery beacon directly out of the selected physical LAN IP
+/// to its directed subnet broadcast address (bypassing Radmin / ProtonVPN).
+pub async fn send_discovery_beacon_once(state: &AppState) {
+    let (beacon, bind_ip_str, prefix) = {
+        let s = state.inner.read().await;
+        (
+            DiscoveryBeacon {
+                peer_id: s.peer_id.clone(),
+                username: s.username.clone(),
+                hostname: s.hostname.clone(),
+                local_ip: s.local_ip.clone(),
+                data_blocked: s.data_blocker_active,
+                active_games: s.active_games.clone(),
+                version: "1.1.0".to_string(),
+            },
+            s.local_ip.clone(),
+            s.subnet_prefix,
+        )
+    };
+
+    let Ok(payload) = serde_json::to_vec(&beacon) else {
+        return;
+    };
+    let bind_ip = bind_ip_str
+        .parse::<Ipv4Addr>()
+        .unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let Ok(sock) = create_reusable_udp(bind_ip, 0) else {
+        return;
+    };
+
+    // 1. Send to directed subnet broadcast (e.g. 192.168.43.255) — bypasses VPN/Radmin adapters!
+    if let Some(subnet_bcast) = compute_subnet_broadcast(&bind_ip_str, prefix) {
+        let dest = SocketAddr::new(IpAddr::V4(subnet_bcast), DISCOVERY_PORT);
+        let _ = sock.send_to(&payload, dest).await;
+    }
+    // 2. Also send to 255.255.255.255 from the bound physical IP as fallback
+    let global_bcast = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), DISCOVERY_PORT);
+    let _ = sock.send_to(&payload, global_bcast).await;
+}
+
+/// Scan localhost for active LAN game servers.
+pub async fn scan_local_games_once(state: &AppState) {
+    let local_ip = state.inner.read().await.local_ip.clone();
+    let mut found = Vec::new();
+    for (name, port, proto) in KNOWN_GAME_PORTS {
+        if *proto == "TCP" {
+            let addr = format!("127.0.0.1:{}", port);
+            if tokio::time::timeout(Duration::from_millis(100), TcpStream::connect(&addr))
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false)
+            {
+                found.push(ActiveGameServer {
+                    game_name: name.to_string(),
+                    ip: local_ip.clone(),
+                    port: *port,
+                    protocol: "TCP".to_string(),
+                });
+            }
+        }
+    }
+    state.inner.write().await.active_games = found;
+}
+
+/// Trigger an immediate full refresh (adapters + discovery burst + game scan + stale prune).
+pub async fn refresh_lobby_now(state: &AppState) {
+    let _ = refresh_adapters_in_state(state).await;
+    scan_local_games_once(state).await;
+    {
+        let mut s = state.inner.write().await;
+        let now = Utc::now().timestamp();
+        s.peers.retain(|_, p| now - p.last_seen_unix < 10);
+    }
+    send_discovery_beacon_once(state).await;
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    send_discovery_beacon_once(state).await;
+}
+
 pub fn spawn_discovery_and_ping(state: AppState) {
-    // 1. UDP Discovery Broadcaster + Listener
+    // 1. UDP Discovery Listener & Broadcaster (bound to selected physical LAN IP)
     let st_disc = state.clone();
     tokio::spawn(async move {
-        let sock = match create_reusable_udp(DISCOVERY_PORT) {
+        let _ = refresh_adapters_in_state(&st_disc).await;
+
+        let recv_sock = match create_reusable_udp(Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT) {
             Ok(s) => std::sync::Arc::new(s),
             Err(_) => return,
         };
 
-        // Receiver loop
-        let recv_sock = sock.clone();
         let recv_state = st_disc.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 8192];
@@ -76,6 +168,7 @@ pub fn spawn_discovery_and_ping(state: AppState) {
                         if beacon.peer_id == s.peer_id {
                             continue;
                         }
+                        // Prefer source IP from actual LAN packet (always real Wi-Fi IP)
                         let ip = src.ip().to_string();
                         let now = Utc::now().timestamp();
                         let entry = s.peers.entry(beacon.peer_id.clone()).or_insert_with(|| PeerInfo {
@@ -83,24 +176,17 @@ pub fn spawn_discovery_and_ping(state: AppState) {
                             username: beacon.username.clone(),
                             hostname: beacon.hostname.clone(),
                             ip: ip.clone(),
-                            role: beacon.role.clone(),
-                            room_name: beacon.room_name.clone(),
                             ping_ms: None,
                             jitter_ms: None,
                             packet_loss_pct: 0.0,
                             data_blocked: beacon.data_blocked,
-                            policy: beacon.policy.clone(),
                             active_games: beacon.active_games.clone(),
                             last_seen_unix: now,
-                            connected_to_host: false,
                         });
                         entry.username = beacon.username;
                         entry.hostname = beacon.hostname;
                         entry.ip = ip;
-                        entry.role = beacon.role;
-                        entry.room_name = beacon.room_name;
                         entry.data_blocked = beacon.data_blocked;
-                        entry.policy = beacon.policy;
                         entry.active_games = beacon.active_games;
                         entry.last_seen_unix = now;
                     }
@@ -108,42 +194,27 @@ pub fn spawn_discovery_and_ping(state: AppState) {
             }
         });
 
-        // Broadcaster + Stale Peer Pruner
+        let mut tick_count: u64 = 0;
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         loop {
             interval.tick().await;
-            let beacon = {
-                let mut s = st_disc.inner.write().await;
-                if let Ok(ip) = local_ip_address::local_ip() {
-                    s.local_ip = ip.to_string();
-                }
-                let now = Utc::now().timestamp();
-                s.peers.retain(|_, p| now - p.last_seen_unix < 12 || p.connected_to_host);
-                DiscoveryBeacon {
-                    peer_id: s.peer_id.clone(),
-                    username: s.username.clone(),
-                    hostname: s.hostname.clone(),
-                    role: s.role.clone(),
-                    room_name: s.room_name.clone(),
-                    data_blocked: s.data_blocker_active,
-                    policy: s.policy.clone(),
-                    active_games: s.active_games.clone(),
-                    version: "1.0.0".to_string(),
-                }
-            };
-
-            if let Ok(payload) = serde_json::to_vec(&beacon) {
-                let broadcast_addr: SocketAddr =
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), DISCOVERY_PORT);
-                let _ = sock.send_to(&payload, broadcast_addr).await;
+            tick_count += 1;
+            if tick_count % 5 == 0 {
+                let _ = refresh_adapters_in_state(&st_disc).await;
             }
+            {
+                let mut s = st_disc.inner.write().await;
+                let now = Utc::now().timestamp();
+                s.peers.retain(|_, p| now - p.last_seen_unix < 12);
+            }
+            send_discovery_beacon_once(&st_disc).await;
         }
     });
 
-    // 2. App-Level UDP Ping Responder & Prober (bypasses Windows ICMP blocks)
+    // 2. App-Level UDP Ping Responder & Prober (bypasses Windows ICMP blocks & VPNs)
     let st_ping = state.clone();
     tokio::spawn(async move {
-        let sock = match create_reusable_udp(PING_PORT) {
+        let sock = match create_reusable_udp(Ipv4Addr::UNSPECIFIED, PING_PORT) {
             Ok(s) => std::sync::Arc::new(s),
             Err(_) => return,
         };
@@ -218,7 +289,6 @@ pub fn spawn_discovery_and_ping(state: AppState) {
                 )
             };
 
-            // Prune old timed-out pings
             {
                 let mut p_map = pending.lock().await;
                 p_map.retain(|_, t| t.elapsed() < Duration::from_secs(6));
@@ -248,59 +318,40 @@ pub fn spawn_discovery_and_ping(state: AppState) {
         }
     });
 
-    // 3. Active Local Game Server Scanner (every 6 seconds)
+    // 3. Active Local Game Server Scanner
     let st_scan = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(6));
         loop {
             interval.tick().await;
-            let local_ip = st_scan.inner.read().await.local_ip.clone();
-            let mut found = Vec::new();
-            for (name, port, proto) in KNOWN_GAME_PORTS {
-                if *proto == "TCP" {
-                    let addr = format!("127.0.0.1:{}", port);
-                    if tokio::time::timeout(Duration::from_millis(120), TcpStream::connect(&addr))
-                        .await
-                        .map(|r| r.is_ok())
-                        .unwrap_or(false)
-                    {
-                        found.push(ActiveGameServer {
-                            game_name: name.to_string(),
-                            ip: local_ip.clone(),
-                            port: *port,
-                            protocol: "TCP".to_string(),
-                        });
-                    }
-                }
-            }
-            st_scan.inner.write().await.active_games = found;
+            scan_local_games_once(&st_scan).await;
         }
     });
 
-    // 4. LAN Broadcast Relay (forwards common game LAN beacons when enabled)
+    // 4. LAN Broadcast Relay (forwards game LAN beacons strictly to selected physical subnet)
     let st_relay = state;
     tokio::spawn(async move {
-        // Relay Minecraft LAN (4445) & Source/Terraria/Generic beacons
         let relay_ports: [u16; 2] = [4445, 19132];
         for port in relay_ports {
             let st_c = st_relay.clone();
             tokio::spawn(async move {
-                let sock = match create_reusable_udp(port) {
+                let sock = match create_reusable_udp(Ipv4Addr::UNSPECIFIED, port) {
                     Ok(s) => s,
                     Err(_) => return,
                 };
                 let mut buf = vec![0u8; 2048];
                 loop {
                     if let Ok((len, src)) = sock.recv_from(&mut buf).await {
-                        let enabled = st_c.inner.read().await.broadcast_relay_active;
-                        if !enabled {
+                        let (enabled, my_ip, prefix) = {
+                            let s = st_c.inner.read().await;
+                            (s.broadcast_relay_active, s.local_ip.clone(), s.subnet_prefix)
+                        };
+                        if !enabled || src.ip().to_string() == my_ip {
                             continue;
                         }
-                        let my_ip = st_c.inner.read().await.local_ip.clone();
-                        if src.ip().to_string() == my_ip {
-                            continue;
-                        }
-                        let bcast = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), port);
+                        let dest_ip = compute_subnet_broadcast(&my_ip, prefix)
+                            .unwrap_or(Ipv4Addr::BROADCAST);
+                        let bcast = SocketAddr::new(IpAddr::V4(dest_ip), port);
                         let _ = sock.send_to(&buf[..len], bcast).await;
                     }
                 }

@@ -4,7 +4,6 @@ import {
   Activity,
   CheckCircle2,
   Copy,
-  Crown,
   FolderOpen,
   Gamepad2,
   HardDriveUpload,
@@ -20,7 +19,6 @@ import {
   Terminal,
   Trash2,
   Unlock,
-  Users,
   Wifi,
   Wrench,
   X,
@@ -28,16 +26,15 @@ import {
 } from "lucide-react";
 import { api } from "./api";
 import type {
-  AccessRequest,
+  AppSnapshot,
   BlockedAppEvent,
   FileTransferProgress,
   GameProfile,
   LanHealthReport,
   PeerInfo,
-  RoomSnapshot,
 } from "./types";
 
-type TabId = "lobby" | "admin" | "games" | "fixer" | "files";
+type TabId = "lobby" | "games" | "fixer" | "files";
 
 function formatBytesPerSec(bps: number): string {
   if (bps < 1024) return `${bps} B/s`;
@@ -52,72 +49,31 @@ function formatBytes(b: number): string {
   return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-function policyBadge(policy: PeerInfo["policy"]) {
-  switch (policy.mode) {
-    case "block_all":
-      return (
-        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium text-emerald-300 border border-emerald-500/30">
-          <Lock className="w-3 h-3" /> LAN-Only (0 B)
-        </span>
-      );
-    case "timed_peek":
-      return (
-        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-300 border border-amber-500/30">
-          <Zap className="w-3 h-3" /> Timed Peek
-        </span>
-      );
-    case "app_whitelist":
-      return (
-        <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/15 px-2.5 py-0.5 text-xs font-medium text-sky-300 border border-sky-500/30">
-          <ShieldCheck className="w-3 h-3" /> App-Only ({policy.apps.length})
-        </span>
-      );
-    case "full_internet":
-      return (
-        <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2.5 py-0.5 text-xs font-medium text-rose-300 border border-rose-500/30">
-          <Unlock className="w-3 h-3" /> Full Internet
-        </span>
-      );
-  }
-}
-
 export default function App() {
   const [tab, setTab] = useState<TabId>("lobby");
-  const [snap, setSnap] = useState<RoomSnapshot | null>(null);
+  const [snap, setSnap] = useState<AppSnapshot | null>(null);
   const [health, setHealth] = useState<LanHealthReport | null>(null);
   const [profiles, setProfiles] = useState<GameProfile[]>([]);
   const [transfers, setTransfers] = useState<FileTransferProgress[]>([]);
+  const [refreshing, setRefreshing] = useState(false);
   const [toast, setToast] = useState<{ kind: "info" | "warn" | "ok"; text: string } | null>(null);
   const [smartAuthPrompt, setSmartAuthPrompt] = useState<BlockedAppEvent | null>(null);
-
-  // Modals / Forms
-  const [showHostModal, setShowHostModal] = useState(false);
-  const [showJoinModal, setShowJoinModal] = useState(false);
-  const [roomNameInput, setRoomNameInput] = useState("LanGuard Arena");
-  const [pinInput, setPinInput] = useState("4829");
-  const [blockHostOnStart, setBlockHostOnStart] = useState(true);
-  const [joinHostIp, setJoinHostIp] = useState("");
-  const [joinPin, setJoinPin] = useState("");
 
   // Right-click context menu on peer row
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; peer: PeerInfo } | null>(null);
 
-  // Forms for Game Unblocker, Profiles, Hotspot, File Drop, Client Request
+  // Forms for Game Unblocker, Profiles, Hotspot, File Drop
   const [unblockExeInput, setUnblockExeInput] = useState("");
   const [newProfName, setNewProfName] = useState("");
   const [newProfExe, setNewProfExe] = useState("");
   const [newProfPorts, setNewProfPorts] = useState("27015");
-  const [newProfAuth, setNewProfAuth] = useState(true);
+  const [newProfAuth] = useState(true);
 
   const [hotspotSsid, setHotspotSsid] = useState("LanGuard-Direct");
   const [hotspotPass, setHotspotPass] = useState("LanGuard1234");
 
   const [dropPeerIp, setDropPeerIp] = useState("");
   const [dropFilePath, setDropFilePath] = useState("");
-
-  const [reqAppPath, setReqAppPath] = useState("");
-  const [reqDuration, setReqDuration] = useState(60);
-  const [reqReason, setReqReason] = useState("Game launcher authentication");
 
   const notify = (text: string, kind: "info" | "warn" | "ok" = "info") => {
     setToast({ kind, text });
@@ -129,7 +85,7 @@ export default function App() {
   const refreshAll = async () => {
     try {
       const [s, p, t] = await Promise.all([
-        api.getRoomSnapshot(),
+        api.getAppSnapshot(),
         api.getProfiles(),
         api.getTransfers(),
       ]);
@@ -138,6 +94,21 @@ export default function App() {
       setTransfers(t);
     } catch (e) {
       console.error(e);
+    }
+  };
+
+  const handleManualRefresh = async () => {
+    setRefreshing(true);
+    try {
+      const updated = await api.refreshPeers();
+      setSnap(updated);
+      const h = await api.runHealthCheck().catch(() => null);
+      if (h) setHealth(h);
+      notify(`Refreshed LAN (${updated.peers.length} peer${updated.peers.length === 1 ? "" : "s"} found)`, "ok");
+    } catch (e) {
+      notify(String(e), "warn");
+    } finally {
+      window.setTimeout(() => setRefreshing(false), 350);
     }
   };
 
@@ -153,23 +124,8 @@ export default function App() {
       listen<BlockedAppEvent>("smart-auth-detected", (ev) => {
         setSmartAuthPrompt(ev.payload);
       }),
-      listen<AccessRequest>("host-access-request", (ev) => {
-        notify(
-          `${ev.payload.username} requested ${ev.payload.duration_secs}s access (${ev.payload.app_name || "Internet"})`,
-          "warn"
-        );
-        refreshAll();
-      }),
       listen<string>("failsafe-triggered", (ev) => {
         notify(ev.payload, "warn");
-        refreshAll();
-      }),
-      listen<{ approved: boolean; note: string }>("access-decision", (ev) => {
-        notify(ev.payload.note, ev.payload.approved ? "ok" : "warn");
-        refreshAll();
-      }),
-      listen<string>("room-kicked", (ev) => {
-        notify(`Removed from room: ${ev.payload}`, "warn");
         refreshAll();
       }),
       listen<FileTransferProgress>("file-transfer-progress", () => {
@@ -200,28 +156,6 @@ export default function App() {
           : "Full Internet restored.",
         updated.data_blocker_active ? "ok" : "info"
       );
-    } catch (e) {
-      notify(String(e), "warn");
-    }
-  };
-
-  const handleStartHost = async () => {
-    try {
-      const updated = await api.startHostRoom(roomNameInput, pinInput, blockHostOnStart);
-      setSnap(updated);
-      setShowHostModal(false);
-      notify(`Hosting '${updated.room_name}' (PIN: ${updated.room_pin})`, "ok");
-    } catch (e) {
-      notify(String(e), "warn");
-    }
-  };
-
-  const handleJoinRoom = async () => {
-    try {
-      const updated = await api.joinRoom(joinHostIp, joinPin);
-      setSnap(updated);
-      setShowJoinModal(false);
-      notify(`Joined '${updated.room_name}' — LAN-Only protection active.`, "ok");
     } catch (e) {
       notify(String(e), "warn");
     }
@@ -260,54 +194,57 @@ export default function App() {
     }
   };
 
-  const handleSmartAuthAction = async (ev: BlockedAppEvent) => {
-    if (!snap) return;
+  const handleSmartAuthPeek = async (ev: BlockedAppEvent) => {
     try {
-      if (snap.role === "client") {
-        await api.clientRequestAccess(
-          ev.app_name,
-          ev.app_path,
-          30,
-          15,
-          `Smart Auth detected ${ev.launcher_label || ev.app_name}`
-        );
-        notify(`Requested 30s App-Only Auth Peek for ${ev.app_name} from Host.`, "ok");
-      } else {
-        const updated = await api.triggerLocalAuthPeek(30, ev.app_path);
-        setSnap(updated);
-        notify(`Granted 30s App-Only Auth Peek to ${ev.app_name}.`, "ok");
-      }
+      const updated = await api.triggerLocalAuthPeek(30, ev.app_path);
+      setSnap(updated);
+      notify(`Granted 30s App-Only Auth Peek to ${ev.app_name}.`, "ok");
       setSmartAuthPrompt(null);
     } catch (e) {
       notify(String(e), "warn");
     }
   };
 
-  const pendingCount = snap?.pending_requests.length ?? 0;
+  const handleAdapterChange = async (e: React.ChangeEvent<HTMLSelectElement>) => {
+    const idx = Number(e.target.value);
+    if (isNaN(idx)) return;
+    try {
+      const updated = await api.selectAdapter(idx);
+      setSnap(updated);
+      notify(`Switched LAN adapter to ${updated.local_ip}`, "ok");
+      api.runHealthCheck().then(setHealth).catch(() => {});
+    } catch (err) {
+      notify(String(err), "warn");
+    }
+  };
 
   return (
     <div className="flex flex-col h-screen bg-surface-950 text-slate-100">
       {/* TOP BAR */}
-      <header className="flex items-center justify-between px-4 py-2.5 bg-surface-900 border-b border-surface-700">
+      <header className="flex items-center justify-between px-4 py-2.5 bg-surface-900 border-b border-surface-700 gap-3">
         <div className="flex items-center gap-3">
-          <div className="flex items-center justify-center w-9 h-9 rounded-lg bg-emerald-500/15 border border-emerald-500/40">
+          <div className="flex items-center justify-center w-9 h-9 rounded-lg bg-emerald-500/15 border border-emerald-500/40 shrink-0">
             <Shield className="w-5 h-5 text-emerald-400" />
           </div>
           <div>
             <div className="flex items-center gap-2">
               <span className="font-bold tracking-tight text-base text-white">LanGuard</span>
-              <span className="text-[11px] px-2 py-0.5 rounded bg-surface-800 border border-surface-600 text-slate-300 font-mono">
+              <span className="text-[11px] px-2 py-0.5 rounded bg-surface-800 border border-surface-600 text-emerald-300 font-mono">
                 {snap?.local_ip ?? "Detecting..."}
               </span>
-              {snap?.role === "host" && (
-                <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300 font-semibold">
-                  <Crown className="w-3 h-3" /> HOST • PIN {snap.room_pin}
-                </span>
-              )}
-              {snap?.role === "client" && (
-                <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-sky-500/15 border border-sky-500/40 text-sky-300 font-semibold">
-                  JOINED • {snap.room_name}
-                </span>
+              {snap && snap.adapters.length > 0 && (
+                <select
+                  value={snap.selected_adapter_index ?? ""}
+                  onChange={handleAdapterChange}
+                  title="Select real physical LAN adapter (Radmin/VPN adapters are deprioritized)"
+                  className="text-[11px] px-2 py-0.5 rounded bg-surface-800 border border-surface-600 text-slate-200 max-w-[230px] truncate"
+                >
+                  {snap.adapters.map((a) => (
+                    <option key={a.interface_index} value={a.interface_index}>
+                      {a.is_virtual ? `[VPN/Virtual] ${a.name}` : a.name} ({a.ip})
+                    </option>
+                  ))}
+                </select>
               )}
             </div>
             <div className="text-xs text-slate-400 flex items-center gap-2">
@@ -321,45 +258,16 @@ export default function App() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          {snap?.role === "standalone" ? (
-            <>
-              <button
-                onClick={() => setShowHostModal(true)}
-                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition"
-              >
-                <Crown className="w-3.5 h-3.5" /> Host Room
-              </button>
-              <button
-                onClick={() => setShowJoinModal(true)}
-                className="px-3 py-1.5 rounded-lg bg-surface-800 hover:bg-surface-700 border border-surface-600 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition"
-              >
-                <Users className="w-3.5 h-3.5" /> Join Room
-              </button>
-            </>
-          ) : (
-            <button
-              onClick={handleEmergencyRestore}
-              className="px-3 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-300 text-xs font-semibold flex items-center gap-1.5 transition"
-            >
-              <X className="w-3.5 h-3.5" /> Leave Room
-            </button>
-          )}
-
+        <div className="flex items-center gap-2 shrink-0">
           {/* Master Data Blocker Toggle */}
           <button
             onClick={handleToggleDataBlock}
-            disabled={snap?.role === "client"}
-            title={
-              snap?.role === "client"
-                ? "Managed by Host (use Leave Room for emergency restore)"
-                : "Toggle Windows WFP LAN-Only Data Blocker"
-            }
+            title="Toggle Windows WFP LAN-Only Data Blocker"
             className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition ${
               snap?.data_blocker_active
                 ? "bg-emerald-500/20 border-emerald-400 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.25)]"
                 : "bg-surface-800 border-surface-600 text-slate-300 hover:bg-surface-700"
-            } ${snap?.role === "client" ? "opacity-70 cursor-not-allowed" : ""}`}
+            }`}
           >
             {snap?.data_blocker_active ? (
               <>
@@ -373,7 +281,7 @@ export default function App() {
           </button>
 
           {/* 30s Auth Peek */}
-          {snap?.data_blocker_active && snap.role !== "client" && (
+          {snap?.data_blocker_active && (
             <button
               onClick={async () => {
                 const u = await api.triggerLocalAuthPeek(30, null);
@@ -402,12 +310,10 @@ export default function App() {
           </div>
           <div className="flex items-center gap-2">
             <button
-              onClick={() => handleSmartAuthAction(smartAuthPrompt)}
+              onClick={() => handleSmartAuthPeek(smartAuthPrompt)}
               className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white font-semibold"
             >
-              {snap?.role === "client"
-                ? "Request 30s App-Only Peek"
-                : "Allow 30s App-Only Peek"}
+              Allow 30s App-Only Peek
             </button>
             <button
               onClick={() => setSmartAuthPrompt(null)}
@@ -425,7 +331,6 @@ export default function App() {
         <aside className="w-56 bg-surface-900 border-r border-surface-700 p-3 flex flex-col gap-1.5">
           {[
             { id: "lobby" as TabId, label: "Lobby & Peers", icon: Network, badge: snap?.peers.length ?? 0 },
-            { id: "admin" as TabId, label: "Host Admin & Requests", icon: Crown, badge: pendingCount },
             { id: "games" as TabId, label: "Smart Auth & Games", icon: Gamepad2, badge: snap?.blocked_apps.length ?? 0 },
             { id: "fixer" as TabId, label: "LAN Fixer & Hotspot", icon: Wrench, badge: health?.warnings.length ?? 0 },
             { id: "files" as TabId, label: "File & Mod Drop", icon: HardDriveUpload, badge: transfers.length },
@@ -447,13 +352,7 @@ export default function App() {
                   {item.label}
                 </span>
                 {item.badge > 0 && (
-                  <span
-                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
-                      item.id === "admin" && pendingCount > 0
-                        ? "bg-amber-500 text-black"
-                        : "bg-surface-700 text-slate-300"
-                    }`}
-                  >
+                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-surface-700 text-slate-300">
                     {item.badge}
                   </span>
                 )}
@@ -463,10 +362,16 @@ export default function App() {
 
           <div className="mt-auto pt-3 border-t border-surface-700 space-y-2">
             <button
+              onClick={handleFixLan}
+              className="w-full py-2 px-3 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-xs text-emerald-300 font-semibold flex items-center justify-center gap-1.5 transition"
+            >
+              <Wrench className="w-3.5 h-3.5" /> Quick Fix LAN &amp; Ping
+            </button>
+            <button
               onClick={handleEmergencyRestore}
               className="w-full py-2 px-3 rounded-lg bg-surface-800 hover:bg-rose-950/60 border border-surface-600 hover:border-rose-500/40 text-xs text-slate-300 hover:text-rose-300 flex items-center justify-center gap-1.5 transition"
             >
-              <RefreshCw className="w-3.5 h-3.5" /> Emergency Restore Net
+              <RefreshCw className="w-3.5 h-3.5" /> Restore Internet
             </button>
           </div>
         </aside>
@@ -478,17 +383,27 @@ export default function App() {
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <div>
-                  <h2 className="text-lg font-bold text-white">LAN Peers & Active Game Servers</h2>
+                  <h2 className="text-lg font-bold text-white">LAN Peers &amp; Active Game Servers</h2>
                   <p className="text-xs text-slate-400">
-                    Right-click any PC to copy IPv4, Ping in CMD, send mods, or manage internet access.
+                    Right-click any PC to copy IPv4, Ping in CMD (bypassing Radmin/VPN), or send mods over LAN.
                   </p>
                 </div>
-                <button
-                  onClick={() => copyText(snap?.local_ip ?? "", "My IPv4")}
-                  className="px-3 py-1.5 rounded-lg bg-surface-800 hover:bg-surface-700 border border-surface-600 text-xs flex items-center gap-1.5"
-                >
-                  <Copy className="w-3.5 h-3.5 text-emerald-400" /> Copy My IP ({snap?.local_ip})
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={handleManualRefresh}
+                    disabled={refreshing}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
+                    Refresh
+                  </button>
+                  <button
+                    onClick={() => copyText(snap?.local_ip ?? "", "My LAN IP")}
+                    className="px-3 py-1.5 rounded-lg bg-surface-800 hover:bg-surface-700 border border-surface-600 text-xs flex items-center gap-1.5"
+                  >
+                    <Copy className="w-3.5 h-3.5 text-emerald-400" /> Copy My IP ({snap?.local_ip})
+                  </button>
+                </div>
               </div>
 
               <div className="rounded-xl border border-surface-700 bg-surface-900 overflow-hidden">
@@ -498,9 +413,9 @@ export default function App() {
                       <th className="px-4 py-3">Player / PC</th>
                       <th className="px-4 py-3">LAN IPv4</th>
                       <th className="px-4 py-3">Ping / Jitter</th>
-                      <th className="px-4 py-3">Internet Policy</th>
+                      <th className="px-4 py-3">Data Shield</th>
                       <th className="px-4 py-3">Active LAN Games</th>
-                      <th className="px-4 py-3 text-right">Quick Actions</th>
+                      <th className="px-4 py-3 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-surface-800">
@@ -508,9 +423,9 @@ export default function App() {
                       <tr>
                         <td colSpan={6} className="px-4 py-12 text-center text-slate-400">
                           <Radio className="w-7 h-7 mx-auto mb-2 text-emerald-500/60 animate-pulse" />
-                          <div className="font-medium text-slate-300">Scanning local hotspot / LAN...</div>
+                          <div className="font-medium text-slate-300">Scanning local Wi-Fi / LAN subnet...</div>
                           <div className="text-[11px] mt-1">
-                            Open LanGuard on another PC on the same Wi-Fi hotspot or router and it will appear here automatically.
+                            Open LanGuard on another PC on the same hotspot/router and click <strong>Refresh</strong> (or click <strong>Quick Fix LAN &amp; Ping</strong> on both PCs).
                           </div>
                         </td>
                       </tr>
@@ -537,9 +452,6 @@ export default function App() {
                             <div className="font-semibold text-white flex items-center gap-1.5">
                               <span className="w-2 h-2 rounded-full bg-emerald-400" />
                               {peer.username}
-                              {peer.role === "host" && (
-                                <Crown className="w-3.5 h-3.5 text-amber-400" />
-                              )}
                             </div>
                             <div className="text-[11px] text-slate-400">{peer.hostname}</div>
                           </td>
@@ -552,7 +464,17 @@ export default function App() {
                               Jitter: {peer.jitter_ms ?? 0}ms • Loss: {peer.packet_loss_pct}%
                             </div>
                           </td>
-                          <td className="px-4 py-3">{policyBadge(peer.policy)}</td>
+                          <td className="px-4 py-3">
+                            {peer.data_blocked ? (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium text-emerald-300 border border-emerald-500/30">
+                                <Lock className="w-3 h-3" /> LAN-Only (0 B)
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-surface-800 px-2.5 py-0.5 text-xs font-medium text-slate-300 border border-surface-600">
+                                <Unlock className="w-3 h-3" /> Internet Open
+                              </span>
+                            )}
+                          </td>
                           <td className="px-4 py-3">
                             {peer.active_games.length === 0 ? (
                               <span className="text-slate-500">None detected</span>
@@ -583,7 +505,7 @@ export default function App() {
                               </button>
                               <button
                                 onClick={() => api.openPingCmd(peer.ip)}
-                                title="Ping in CMD"
+                                title="Ping in CMD (via real LAN IP)"
                                 className="p-1.5 rounded bg-surface-800 hover:bg-surface-700 text-slate-300"
                               >
                                 <Terminal className="w-3.5 h-3.5" />
@@ -609,222 +531,9 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB 2: HOST ADMIN & CLIENT REQUESTS */}
-          {tab === "admin" && (
-            <div className="space-y-5">
-              <div>
-                <h2 className="text-lg font-bold text-white">Host Network Control & Access Requests</h2>
-                <p className="text-xs text-slate-400">
-                  Hosts control every joined PC&apos;s internet access in real time. Joined PCs can request temporary app-only or timed internet peeks.
-                </p>
-              </div>
-
-              {/* Client Request Form */}
-              {snap?.role === "client" && (
-                <div className="p-4 rounded-xl bg-surface-900 border border-sky-500/30 space-y-3">
-                  <div className="text-sm font-semibold text-sky-300">
-                    Request Internet / App Access from Host
-                  </div>
-                  <div className="grid grid-cols-3 gap-3">
-                    <input
-                      value={reqAppPath}
-                      onChange={(e) => setReqAppPath(e.target.value)}
-                      placeholder="Optional .exe path (e.g. C:\Program Files (x86)\Steam\steam.exe)"
-                      className="col-span-2 px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-white"
-                    />
-                    <input
-                      type="number"
-                      value={reqDuration}
-                      onChange={(e) => setReqDuration(Number(e.target.value))}
-                      className="px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-white"
-                      placeholder="Seconds (e.g. 60)"
-                    />
-                  </div>
-                  <div className="flex gap-3">
-                    <input
-                      value={reqReason}
-                      onChange={(e) => setReqReason(e.target.value)}
-                      placeholder="Reason (e.g. Steam login check)"
-                      className="flex-1 px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-white"
-                    />
-                    <button
-                      onClick={async () => {
-                        try {
-                          const appName = reqAppPath
-                            ? reqAppPath.split("\\").pop() || reqAppPath
-                            : null;
-                          await api.clientRequestAccess(
-                            appName,
-                            reqAppPath || null,
-                            reqDuration,
-                            20,
-                            reqReason
-                          );
-                          notify("Access request sent to Host!", "ok");
-                        } catch (e) {
-                          notify(String(e), "warn");
-                        }
-                      }}
-                      className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
-                    >
-                      Send Request
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Host Pending Requests Queue */}
-              <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 space-y-3">
-                <div className="text-sm font-semibold text-white flex items-center gap-2">
-                  <Zap className="w-4 h-4 text-amber-400" /> Pending Access Requests ({pendingCount})
-                </div>
-                {pendingCount === 0 ? (
-                  <div className="text-xs text-slate-400 py-4">
-                    No pending access requests. When a joined player needs Steam or temporary internet, their request appears here.
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {snap?.pending_requests.map((r) => (
-                      <div
-                        key={r.id}
-                        className="p-3 rounded-lg bg-surface-800 border border-amber-500/30 flex items-center justify-between gap-3"
-                      >
-                        <div className="text-xs">
-                          <div className="font-semibold text-white">
-                            {r.username} ({r.peer_ip}) —{" "}
-                            <span className="text-amber-300">
-                              {r.app_name || "Full Internet Peek"} ({r.duration_secs}s)
-                            </span>
-                          </div>
-                          <div className="text-slate-400 mt-0.5">{r.reason}</div>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          {r.app_path && (
-                            <button
-                              onClick={async () => {
-                                const u = await api.hostRespondRequest(
-                                  r.id,
-                                  true,
-                                  true,
-                                  r.duration_secs,
-                                  r.max_mb ?? undefined
-                                );
-                                setSnap(u);
-                                notify(`Approved App-Only peek for ${r.username}`, "ok");
-                              }}
-                              className="px-2.5 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
-                            >
-                              Approve App Only
-                            </button>
-                          )}
-                          <button
-                            onClick={async () => {
-                              const u = await api.hostRespondRequest(
-                                r.id,
-                                true,
-                                false,
-                                r.duration_secs,
-                                r.max_mb ?? undefined
-                              );
-                              setSnap(u);
-                              notify(`Approved ${r.duration_secs}s peek for ${r.username}`, "ok");
-                            }}
-                            className="px-2.5 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
-                          >
-                            Approve {r.duration_secs}s
-                          </button>
-                          <button
-                            onClick={async () => {
-                              const u = await api.hostRespondRequest(r.id, false, false, 0);
-                              setSnap(u);
-                              notify(`Denied request from ${r.username}`, "info");
-                            }}
-                            className="px-2.5 py-1.5 rounded bg-rose-600/25 hover:bg-rose-600/40 text-rose-300 text-xs font-semibold"
-                          >
-                            Deny
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Host Per-PC Policy Matrix */}
-              {snap?.role === "host" && (
-                <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 space-y-3">
-                  <div className="text-sm font-semibold text-white">Connected Room PCs (Admin Override)</div>
-                  {snap.peers.filter((p) => p.connected_to_host).length === 0 ? (
-                    <div className="text-xs text-slate-400">
-                      Share your IP (<code className="text-emerald-300">{snap.local_ip}</code>) and PIN (
-                      <code className="text-amber-300">{snap.room_pin}</code>) with friends so they can join.
-                    </div>
-                  ) : (
-                    <div className="space-y-2">
-                      {snap.peers
-                        .filter((p) => p.connected_to_host)
-                        .map((peer) => (
-                          <div
-                            key={peer.peer_id}
-                            className="p-3 rounded-lg bg-surface-800 flex items-center justify-between"
-                          >
-                            <div>
-                              <div className="text-xs font-semibold text-white">
-                                {peer.username} <span className="text-slate-400 font-mono">({peer.ip})</span>
-                              </div>
-                              <div className="mt-1">{policyBadge(peer.policy)}</div>
-                            </div>
-                            <div className="flex items-center gap-1.5 text-xs">
-                              <button
-                                onClick={async () => {
-                                  setSnap(await api.hostSetPeerPolicy(peer.peer_id, "block_all"));
-                                  notify(`Blocked internet for ${peer.username}`, "ok");
-                                }}
-                                className="px-2.5 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300"
-                              >
-                                Block All
-                              </button>
-                              <button
-                                onClick={async () => {
-                                  setSnap(await api.hostSetPeerPolicy(peer.peer_id, "timed_peek", 60));
-                                  notify(`Granted 60s peek to ${peer.username}`, "info");
-                                }}
-                                className="px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/40 text-amber-300"
-                              >
-                                60s Peek
-                              </button>
-                              <button
-                                onClick={async () => {
-                                  setSnap(await api.hostSetPeerPolicy(peer.peer_id, "full_internet"));
-                                  notify(`Granted Full Internet to ${peer.username}`, "warn");
-                                }}
-                                className="px-2.5 py-1 rounded bg-surface-700 hover:bg-surface-600 text-slate-200"
-                              >
-                                Full Net
-                              </button>
-                              <button
-                                onClick={async () => {
-                                  setSnap(await api.hostKickPeer(peer.peer_id));
-                                  notify(`Kicked ${peer.username}`, "info");
-                                }}
-                                className="px-2 py-1 rounded bg-rose-600/20 hover:bg-rose-600/40 text-rose-300"
-                              >
-                                Kick
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* TAB 3: SMART AUTH, EPHEMERAL GAME UNBLOCKER & PROFILES */}
+          {/* TAB 2: SMART AUTH, EPHEMERAL GAME UNBLOCKER & PROFILES */}
           {tab === "games" && (
             <div className="space-y-5">
-              {/* One-Click Ephemeral Game Firewall Unblocker */}
               <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 space-y-3">
                 <div>
                   <h3 className="text-sm font-bold text-white flex items-center gap-2">
@@ -862,7 +571,6 @@ export default function App() {
                 )}
               </div>
 
-              {/* Per-Game Quick Profiles */}
               <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 space-y-3">
                 <div className="text-sm font-bold text-white">Per-Game Quick Profiles</div>
                 <div className="grid grid-cols-2 gap-3">
@@ -917,7 +625,6 @@ export default function App() {
                   ))}
                 </div>
 
-                {/* Add New Profile */}
                 <div className="pt-2 border-t border-surface-700 grid grid-cols-12 gap-2">
                   <input
                     value={newProfName}
@@ -963,14 +670,13 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Live Blocked Apps Feed */}
               <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 space-y-2">
                 <div className="text-sm font-bold text-white">
-                  Smart Auth & Blocked Outbound Apps ({snap?.blocked_apps.length ?? 0})
+                  Smart Auth &amp; Blocked Outbound Apps ({snap?.blocked_apps.length ?? 0})
                 </div>
-                {(!snap || snap.blocked_apps.length === 0) ? (
+                {!snap || snap.blocked_apps.length === 0 ? (
                   <div className="text-xs text-slate-400">
-                    No blocked background apps recorded yet. Turn on the Data Blocker to catch leaks & launcher auth attempts.
+                    No blocked background apps recorded yet. Turn on the Data Blocker to catch leaks &amp; launcher auth attempts.
                   </div>
                 ) : (
                   <div className="space-y-1.5">
@@ -993,10 +699,10 @@ export default function App() {
                             {b.blocked_count}x blocked
                           </span>
                           <button
-                            onClick={() => handleSmartAuthAction(b)}
+                            onClick={() => handleSmartAuthPeek(b)}
                             className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold"
                           >
-                            {snap.role === "client" ? "Request 30s" : "Allow 30s"}
+                            Allow 30s App-Only
                           </button>
                         </div>
                       </div>
@@ -1007,10 +713,9 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB 4: LAN FIXER & OFFLINE PC HOTSPOT */}
+          {/* TAB 3: LAN FIXER & OFFLINE PC HOTSPOT */}
           {tab === "fixer" && (
             <div className="space-y-5">
-              {/* Auto LAN Health & Fixer */}
               <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 space-y-4">
                 <div className="flex items-center justify-between">
                   <div>
@@ -1018,7 +723,7 @@ export default function App() {
                       <Wrench className="w-4 h-4 text-emerald-400" /> Auto LAN Connection Fixer
                     </h3>
                     <p className="text-xs text-slate-400">
-                      Fixes Public Wi-Fi blocking, sets Wi-Fi adapter priority metric to 1, and checks for AP Isolation. Auto-restores on exit.
+                      Switches Public Wi-Fi to Private, sets physical adapter Metric to 1 (bypassing Radmin/ProtonVPN/WSL), and enables temporary 2-way Ping + LAN rules. Auto-restores on exit.
                     </p>
                   </div>
                   <div className="flex gap-2">
@@ -1043,7 +748,7 @@ export default function App() {
                 {health && (
                   <div className="grid grid-cols-3 gap-3 text-xs">
                     <div className="p-3 rounded-lg bg-surface-800 border border-surface-700">
-                      <div className="text-slate-400 text-[11px]">Active Adapter</div>
+                      <div className="text-slate-400 text-[11px]">Selected Physical Adapter</div>
                       <div className="font-semibold text-white mt-0.5">
                         {health.adapter?.name ?? "None"}
                       </div>
@@ -1060,7 +765,7 @@ export default function App() {
                       >
                         {health.adapter?.network_category ?? "Unknown"}
                       </div>
-                      <div className="text-[11px] text-slate-400">Needs Private for LAN</div>
+                      <div className="text-[11px] text-slate-400">Needs Private for 2-way Ping/LAN</div>
                     </div>
                     <div className="p-3 rounded-lg bg-surface-800 border border-surface-700">
                       <div className="text-slate-400 text-[11px]">Adapter Priority Metric</div>
@@ -1071,7 +776,7 @@ export default function App() {
                       >
                         Metric: {health.adapter?.interface_metric ?? "—"}
                       </div>
-                      <div className="text-[11px] text-slate-400">Target: 1 (Beats WSL/VPN)</div>
+                      <div className="text-[11px] text-slate-400">Target: 1 (Beats Radmin/Proton/WSL)</div>
                     </div>
                   </div>
                 )}
@@ -1089,12 +794,11 @@ export default function App() {
                   </div>
                 )}
 
-                {/* LAN Broadcast Relay Toggle */}
                 <div className="pt-3 border-t border-surface-700 flex items-center justify-between">
                   <div>
                     <div className="text-xs font-semibold text-white">LAN Broadcast Relay (Stubborn Game Fixer)</div>
                     <div className="text-[11px] text-slate-400">
-                      Rebroadcasts Minecraft &amp; older LAN game discovery packets across the active Wi-Fi subnet.
+                      Rebroadcasts Minecraft &amp; older LAN game discovery packets directly onto your real Wi-Fi subnet.
                     </div>
                   </div>
                   <button
@@ -1114,7 +818,6 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Offline PC Hotspot Mode */}
               <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 space-y-3">
                 <div>
                   <h3 className="text-sm font-bold text-white flex items-center gap-2">
@@ -1176,7 +879,7 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB 5: LAN FILE & MOD DROP */}
+          {/* TAB 4: LAN FILE & MOD DROP */}
           {tab === "files" && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
@@ -1290,7 +993,7 @@ export default function App() {
         </div>
         <div className="flex items-center gap-3 text-slate-400">
           <span className="text-emerald-400">● Dead-Man&apos;s Switch: Armed (Dynamic WFP + SSID Guard)</span>
-          <span>v1.0.0</span>
+          <span>v1.1.0</span>
         </div>
       </footer>
 
@@ -1324,128 +1027,6 @@ export default function App() {
           >
             <Send className="w-3.5 h-3.5 text-indigo-400" /> Send File / Mod
           </button>
-          {snap?.role === "host" && ctxMenu.peer.connected_to_host && (
-            <>
-              <div className="my-1 border-t border-surface-700" />
-              <button
-                onClick={async () => {
-                  setSnap(await api.hostSetPeerPolicy(ctxMenu.peer.peer_id, "block_all"));
-                  notify(`Blocked internet for ${ctxMenu.peer.username}`, "ok");
-                }}
-                className="w-full px-3 py-2 text-left hover:bg-surface-700 text-emerald-300 flex items-center gap-2"
-              >
-                <Lock className="w-3.5 h-3.5" /> Block Internet (LAN-Only)
-              </button>
-              <button
-                onClick={async () => {
-                  setSnap(await api.hostSetPeerPolicy(ctxMenu.peer.peer_id, "timed_peek", 60));
-                  notify(`Granted 60s Internet Peek to ${ctxMenu.peer.username}`, "info");
-                }}
-                className="w-full px-3 py-2 text-left hover:bg-surface-700 text-amber-300 flex items-center gap-2"
-              >
-                <Zap className="w-3.5 h-3.5" /> Grant 60s Internet Peek
-              </button>
-              <button
-                onClick={async () => {
-                  setSnap(await api.hostKickPeer(ctxMenu.peer.peer_id));
-                  notify(`Kicked ${ctxMenu.peer.username}`, "info");
-                }}
-                className="w-full px-3 py-2 text-left hover:bg-rose-900/50 text-rose-300 flex items-center gap-2"
-              >
-                <X className="w-3.5 h-3.5" /> Kick from Room
-              </button>
-            </>
-          )}
-        </div>
-      )}
-
-      {/* HOST ROOM MODAL */}
-      {showHostModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center">
-          <div className="w-96 rounded-xl bg-surface-900 border border-surface-700 p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="font-bold text-white flex items-center gap-2">
-                <Crown className="w-4 h-4 text-amber-400" /> Host LanGuard Room
-              </h3>
-              <button onClick={() => setShowHostModal(false)} className="text-slate-400 hover:text-white">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="space-y-2.5 text-xs">
-              <div>
-                <label className="text-slate-400 block mb-1">Room Name</label>
-                <input
-                  value={roomNameInput}
-                  onChange={(e) => setRoomNameInput(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-white"
-                />
-              </div>
-              <div>
-                <label className="text-slate-400 block mb-1">4-Digit Room PIN (Protects Client Firewalls)</label>
-                <input
-                  value={pinInput}
-                  onChange={(e) => setPinInput(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-white font-mono"
-                />
-              </div>
-              <label className="flex items-center gap-2 text-slate-300 pt-1">
-                <input
-                  type="checkbox"
-                  checked={blockHostOnStart}
-                  onChange={(e) => setBlockHostOnStart(e.target.checked)}
-                />
-                Also enable LAN-Only Data Blocker on this Host PC
-              </label>
-            </div>
-            <button
-              onClick={handleStartHost}
-              className="w-full py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
-            >
-              Start Hosting
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* JOIN ROOM MODAL */}
-      {showJoinModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center">
-          <div className="w-96 rounded-xl bg-surface-900 border border-surface-700 p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="font-bold text-white flex items-center gap-2">
-                <Users className="w-4 h-4 text-sky-400" /> Join Host Room
-              </h3>
-              <button onClick={() => setShowJoinModal(false)} className="text-slate-400 hover:text-white">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="space-y-2.5 text-xs">
-              <div>
-                <label className="text-slate-400 block mb-1">Host LAN IPv4 Address</label>
-                <input
-                  value={joinHostIp}
-                  onChange={(e) => setJoinHostIp(e.target.value)}
-                  placeholder="e.g. 192.168.43.15"
-                  className="w-full px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-white font-mono"
-                />
-              </div>
-              <div>
-                <label className="text-slate-400 block mb-1">Room PIN</label>
-                <input
-                  value={joinPin}
-                  onChange={(e) => setJoinPin(e.target.value)}
-                  placeholder="4-digit PIN from Host"
-                  className="w-full px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-white font-mono"
-                />
-              </div>
-            </div>
-            <button
-              onClick={handleJoinRoom}
-              className="w-full py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
-            >
-              Join &amp; Enable LAN-Only Shield
-            </button>
-          </div>
         </div>
       )}
 

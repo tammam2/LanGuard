@@ -1,87 +1,33 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AppSnapshot,
   FileTransferProgress,
   GameProfile,
   HotspotStatus,
   LanHealthReport,
-  RoomSnapshot,
 } from "./types";
 
 export const api = {
-  getRoomSnapshot: () => invoke<RoomSnapshot>("get_room_snapshot"),
+  getAppSnapshot: () => invoke<AppSnapshot>("get_app_snapshot"),
+  refreshPeers: () => invoke<AppSnapshot>("refresh_peers"),
+  selectAdapter: (interfaceIndex: number) =>
+    invoke<AppSnapshot>("select_adapter", { interfaceIndex }),
   setUsername: (username: string) => invoke<void>("set_username", { username }),
   setLocalDataBlock: (enabled: boolean) =>
-    invoke<RoomSnapshot>("set_local_data_block", { enabled }),
+    invoke<AppSnapshot>("set_local_data_block", { enabled }),
   triggerLocalAuthPeek: (durationSecs: number, appPath?: string | null) =>
-    invoke<RoomSnapshot>("trigger_local_auth_peek", {
+    invoke<AppSnapshot>("trigger_local_auth_peek", {
       durationSecs,
       appPath: appPath ?? null,
     }),
   emergencyRestoreInternet: () =>
-    invoke<RoomSnapshot>("emergency_restore_internet"),
-  startHostRoom: (
-    roomName: string,
-    pin: string,
-    blockHostInternet: boolean
-  ) =>
-    invoke<RoomSnapshot>("start_host_room", {
-      roomName,
-      pin,
-      blockHostInternet,
-    }),
-  joinRoom: (hostIp: string, pin: string) =>
-    invoke<RoomSnapshot>("join_room", { hostIp, pin }),
-  leaveRoom: () => invoke<RoomSnapshot>("leave_room"),
-  hostSetPeerPolicy: (
-    peerId: string,
-    mode: string,
-    durationSecs?: number,
-    appPath?: string,
-    maxMb?: number
-  ) =>
-    invoke<RoomSnapshot>("host_set_peer_policy", {
-      peerId,
-      mode,
-      durationSecs: durationSecs ?? null,
-      appPath: appPath ?? null,
-      maxMb: maxMb ?? null,
-    }),
-  hostRespondRequest: (
-    requestId: string,
-    approved: boolean,
-    appOnly: boolean,
-    durationSecs: number,
-    maxMb?: number
-  ) =>
-    invoke<RoomSnapshot>("host_respond_request", {
-      requestId,
-      approved,
-      appOnly,
-      durationSecs,
-      maxMb: maxMb ?? null,
-    }),
-  hostKickPeer: (peerId: string) =>
-    invoke<RoomSnapshot>("host_kick_peer", { peerId }),
-  clientRequestAccess: (
-    appName: string | null,
-    appPath: string | null,
-    durationSecs: number,
-    maxMb: number | null,
-    reason: string
-  ) =>
-    invoke<string>("client_request_access", {
-      appName,
-      appPath,
-      durationSecs,
-      maxMb,
-      reason,
-    }),
+    invoke<AppSnapshot>("emergency_restore_internet"),
   unblockGameExe: (exePath: string) =>
-    invoke<RoomSnapshot>("unblock_game_exe", { exePath }),
+    invoke<AppSnapshot>("unblock_game_exe", { exePath }),
   runHealthCheck: () => invoke<LanHealthReport>("run_health_check"),
   fixLanIssues: () => invoke<string>("fix_lan_issues"),
   toggleBroadcastRelay: (enabled: boolean) =>
-    invoke<RoomSnapshot>("toggle_broadcast_relay", { enabled }),
+    invoke<AppSnapshot>("toggle_broadcast_relay", { enabled }),
   startHotspot: (ssid: string, password: string) =>
     invoke<HotspotStatus>("start_hotspot", { ssid, password }),
   stopHotspot: () => invoke<HotspotStatus>("stop_hotspot"),

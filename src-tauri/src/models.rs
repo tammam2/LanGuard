@@ -1,32 +1,22 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RoomRole {
-    Standalone,
-    Host,
-    Client,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum InternetPolicy {
     BlockAll,
     TimedPeek {
         until_unix: i64,
-        max_mb: Option<u64>,
     },
     AppWhitelist {
         apps: Vec<String>,
         until_unix: Option<i64>,
-        max_mb: Option<u64>,
     },
     FullInternet,
 }
 
 impl Default for InternetPolicy {
     fn default() -> Self {
-        Self::BlockAll
+        Self::FullInternet
     }
 }
 
@@ -44,31 +34,12 @@ pub struct PeerInfo {
     pub username: String,
     pub hostname: String,
     pub ip: String,
-    pub role: RoomRole,
-    pub room_name: Option<String>,
     pub ping_ms: Option<f64>,
     pub jitter_ms: Option<f64>,
     pub packet_loss_pct: f64,
     pub data_blocked: bool,
-    pub policy: InternetPolicy,
     pub active_games: Vec<ActiveGameServer>,
     pub last_seen_unix: i64,
-    pub connected_to_host: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AccessRequest {
-    pub id: String,
-    pub peer_id: String,
-    pub username: String,
-    pub peer_ip: String,
-    pub app_name: Option<String>,
-    pub app_path: Option<String>,
-    pub duration_secs: u64,
-    pub max_mb: Option<u64>,
-    pub reason: String,
-    pub created_unix: i64,
-    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +67,7 @@ pub struct GameProfile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkAdapterInfo {
     pub name: String,
+    pub description: String,
     pub interface_index: u32,
     pub ip: String,
     pub subnet_prefix: u8,
@@ -104,11 +76,13 @@ pub struct NetworkAdapterInfo {
     pub network_category: String,
     pub interface_metric: u32,
     pub is_wifi: bool,
+    pub is_virtual: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LanHealthReport {
     pub adapter: Option<NetworkAdapterInfo>,
+    pub virtual_adapters_detected: Vec<String>,
     pub is_private_network: bool,
     pub metric_optimized: bool,
     pub ap_isolation_suspected: bool,
@@ -149,21 +123,18 @@ pub struct HotspotStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RoomSnapshot {
+pub struct AppSnapshot {
     pub peer_id: String,
     pub username: String,
     pub hostname: String,
     pub local_ip: String,
-    pub role: RoomRole,
-    pub room_name: Option<String>,
-    pub room_pin: Option<String>,
-    pub host_ip: Option<String>,
+    pub selected_adapter_index: Option<u32>,
+    pub adapters: Vec<NetworkAdapterInfo>,
     pub data_blocker_active: bool,
     pub policy: InternetPolicy,
     pub broadcast_relay_active: bool,
     pub unblocked_exes: Vec<String>,
     pub peers: Vec<PeerInfo>,
-    pub pending_requests: Vec<AccessRequest>,
     pub blocked_apps: Vec<BlockedAppEvent>,
     pub traffic: TrafficStats,
     pub hotspot: HotspotStatus,

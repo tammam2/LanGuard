@@ -1,14 +1,11 @@
-export type RoomRole = "standalone" | "host" | "client";
-
 export type InternetPolicy =
   | { mode: "block_all" }
   | { mode: "full_internet" }
-  | { mode: "timed_peek"; until_unix: number; max_mb?: number | null }
+  | { mode: "timed_peek"; until_unix: number }
   | {
       mode: "app_whitelist";
       apps: string[];
       until_unix?: number | null;
-      max_mb?: number | null;
     };
 
 export interface ActiveGameServer {
@@ -23,30 +20,12 @@ export interface PeerInfo {
   username: string;
   hostname: string;
   ip: string;
-  role: RoomRole;
-  room_name?: string | null;
   ping_ms?: number | null;
   jitter_ms?: number | null;
   packet_loss_pct: number;
   data_blocked: boolean;
-  policy: InternetPolicy;
   active_games: ActiveGameServer[];
   last_seen_unix: number;
-  connected_to_host: boolean;
-}
-
-export interface AccessRequest {
-  id: string;
-  peer_id: string;
-  username: string;
-  peer_ip: string;
-  app_name?: string | null;
-  app_path?: string | null;
-  duration_secs: number;
-  max_mb?: number | null;
-  reason: string;
-  created_unix: number;
-  status: string;
 }
 
 export interface BlockedAppEvent {
@@ -71,6 +50,7 @@ export interface GameProfile {
 
 export interface NetworkAdapterInfo {
   name: string;
+  description: string;
   interface_index: number;
   ip: string;
   subnet_prefix: number;
@@ -79,10 +59,12 @@ export interface NetworkAdapterInfo {
   network_category: string;
   interface_metric: number;
   is_wifi: boolean;
+  is_virtual: boolean;
 }
 
 export interface LanHealthReport {
   adapter?: NetworkAdapterInfo | null;
+  virtual_adapters_detected: string[];
   is_private_network: boolean;
   metric_optimized: boolean;
   ap_isolation_suspected: boolean;
@@ -119,21 +101,18 @@ export interface HotspotStatus {
   message: string;
 }
 
-export interface RoomSnapshot {
+export interface AppSnapshot {
   peer_id: string;
   username: string;
   hostname: string;
   local_ip: string;
-  role: RoomRole;
-  room_name?: string | null;
-  room_pin?: string | null;
-  host_ip?: string | null;
+  selected_adapter_index?: number | null;
+  adapters: NetworkAdapterInfo[];
   data_blocker_active: boolean;
   policy: InternetPolicy;
   broadcast_relay_active: boolean;
   unblocked_exes: string[];
   peers: PeerInfo[];
-  pending_requests: AccessRequest[];
   blocked_apps: BlockedAppEvent[];
   traffic: TrafficStats;
   hotspot: HotspotStatus;
