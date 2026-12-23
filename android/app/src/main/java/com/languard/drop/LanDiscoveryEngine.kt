@@ -1,0 +1,282 @@
+package com.languard.drop
+
+import android.content.Context
+import android.net.wifi.WifiManager
+import android.os.Build
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+class LanDiscoveryEngine(
+    private val context: Context,
+    private val scope: CoroutineScope
+) {
+    companion object {
+        const val DISCOVERY_PORT = 45454
+        const val PING_PORT = 45455
+    }
+
+    val peerId: String = UUID.randomUUID().toString()
+    var deviceName: String = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
+
+    private val _localIp = MutableStateFlow("Detecting...")
+    val localIp: StateFlow<String> = _localIp.asStateFlow()
+
+    private val _peers = MutableStateFlow<List<PeerDevice>>(emptyList())
+    val peers: StateFlow<List<PeerDevice>> = _peers.asStateFlow()
+
+    private val peerMap = ConcurrentHashMap<String, PeerDevice>()
+    private val pendingPings = ConcurrentHashMap<Long, Long>() // seq -> sentMs
+    private var seqCounter = 1L
+
+    private var discoverySocket: DatagramSocket? = null
+    private var pingSocket: DatagramSocket? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private val jobs = mutableListOf<Job>()
+
+    data class LanInterfaceInfo(val ip: String, val broadcast: InetAddress?)
+
+    fun detectLanInterface(): LanInterfaceInfo {
+        val candidates = mutableListOf<Pair<Int, LanInterfaceInfo>>()
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            for (iface in ifaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                val name = iface.name.lowercase()
+                if (name.startsWith("tun") || name.startsWith("ppp") || name.startsWith("rmnet") || name.startsWith("ccmni")) {
+                    continue
+                }
+                val priority = when {
+                    name.startsWith("wlan") || name.startsWith("ap") || name.startsWith("swlan") -> 0
+                    name.startsWith("eth") || name.startsWith("rndis") -> 1
+                    else -> 2
+                }
+                for (ifAddr in iface.interfaceAddresses) {
+                    val addr = ifAddr.address
+                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        candidates.add(priority to LanInterfaceInfo(ip, ifAddr.broadcast))
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        val best = candidates.minByOrNull { it.first }?.second
+        val info = best ?: LanInterfaceInfo("No Wi-Fi LAN", null)
+        _localIp.value = info.ip
+        return info
+    }
+
+    fun start() {
+        stop()
+        try {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            multicastLock = wm?.createMulticastLock("LanGuardDropLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Exception) {
+        }
+
+        detectLanInterface()
+
+        // 1. Discovery Listener on UDP 45454
+        jobs += scope.launch(Dispatchers.IO) {
+            try {
+                val sock = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    broadcast = true
+                    bind(InetSocketAddress(DISCOVERY_PORT))
+                }
+                discoverySocket = sock
+                val buf = ByteArray(4096)
+                while (isActive && !sock.isClosed) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    sock.receive(pkt)
+                    val text = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                    val senderIp = pkt.address.hostAddress ?: continue
+                    try {
+                        val obj = JSONObject(text)
+                        val remoteId = obj.optString("peer_id", "")
+                        if (remoteId.isEmpty() || remoteId == peerId) continue
+                        val username = obj.optString("username", senderIp)
+                        val hostname = obj.optString("hostname", "LAN Device")
+                        val existing = peerMap[remoteId]
+                        peerMap[remoteId] = PeerDevice(
+                            peerId = remoteId,
+                            username = username,
+                            hostname = hostname,
+                            ip = senderIp,
+                            pingMs = existing?.pingMs,
+                            lastSeenMs = System.currentTimeMillis()
+                        )
+                        publishPeers()
+                    } catch (_: Exception) {
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // 2. Discovery Broadcaster every 2 seconds + stale cleanup
+        jobs += scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                sendBeaconOnce()
+                pruneStalePeers()
+                delay(2000)
+            }
+        }
+
+        // 3. Ping Listener & Responder on UDP 45455 (wire-compatible with LanGuard PC)
+        jobs += scope.launch(Dispatchers.IO) {
+            try {
+                val sock = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(PING_PORT))
+                }
+                pingSocket = sock
+                val buf = ByteArray(1024)
+                while (isActive && !sock.isClosed) {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    sock.receive(pkt)
+                    val text = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                    try {
+                        val obj = JSONObject(text)
+                        val kind = obj.optString("kind", "")
+                        val remoteId = obj.optString("peer_id", "")
+                        val seq = obj.optLong("seq", 0L)
+                        val sentMs = obj.optLong("sent_ms", 0L)
+                        if (kind == "req" && remoteId != peerId) {
+                            val reply = JSONObject().apply {
+                                put("kind", "res")
+                                put("peer_id", peerId)
+                                put("seq", seq)
+                                put("sent_ms", sentMs)
+                            }.toString().toByteArray(Charsets.UTF_8)
+                            sock.send(DatagramPacket(reply, reply.size, pkt.address, pkt.port))
+                        } else if (kind == "res" && remoteId != peerId) {
+                            val start = pendingPings.remove(seq) ?: sentMs
+                            val rtt = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+                            val existing = peerMap[remoteId]
+                            if (existing != null) {
+                                peerMap[remoteId] = existing.copy(
+                                    pingMs = rtt,
+                                    lastSeenMs = System.currentTimeMillis()
+                                )
+                                publishPeers()
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // 4. Periodic ping to known peers every 3 seconds
+        jobs += scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(3000)
+                val sock = pingSocket ?: continue
+                if (sock.isClosed) continue
+                for (peer in peerMap.values) {
+                    try {
+                        val seq = seqCounter++
+                        val now = System.currentTimeMillis()
+                        pendingPings[seq] = now
+                        val payload = JSONObject().apply {
+                            put("kind", "req")
+                            put("peer_id", peerId)
+                            put("seq", seq)
+                            put("sent_ms", now)
+                        }.toString().toByteArray(Charsets.UTF_8)
+                        val addr = InetAddress.getByName(peer.ip)
+                        sock.send(DatagramPacket(payload, payload.size, addr, PING_PORT))
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+    }
+
+    fun refreshNow() {
+        scope.launch(Dispatchers.IO) {
+            detectLanInterface()
+            pruneStalePeers()
+            sendBeaconOnce()
+            delay(200)
+            sendBeaconOnce()
+        }
+    }
+
+    private fun sendBeaconOnce() {
+        val info = detectLanInterface()
+        val payload = JSONObject().apply {
+            put("peer_id", peerId)
+            put("username", deviceName)
+            put("hostname", "Android")
+            put("local_ip", info.ip)
+            put("data_blocked", false)
+            put("active_games", JSONArray())
+            put("version", "1.2.0")
+        }.toString().toByteArray(Charsets.UTF_8)
+
+        try {
+            DatagramSocket().use { sock ->
+                sock.broadcast = true
+                if (info.broadcast != null) {
+                    sock.send(DatagramPacket(payload, payload.size, info.broadcast, DISCOVERY_PORT))
+                }
+                val global = InetAddress.getByName("255.255.255.255")
+                sock.send(DatagramPacket(payload, payload.size, global, DISCOVERY_PORT))
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun pruneStalePeers() {
+        val now = System.currentTimeMillis()
+        var changed = false
+        val iter = peerMap.entries.iterator()
+        while (iter.hasNext()) {
+            if (now - iter.next().value.lastSeenMs > 12_000L) {
+                iter.remove()
+                changed = true
+            }
+        }
+        if (changed) publishPeers()
+    }
+
+    private fun publishPeers() {
+        _peers.value = peerMap.values.sortedBy { it.username.lowercase() }
+    }
+
+    fun stop() {
+        jobs.forEach { it.cancel() }
+        jobs.clear()
+        try { discoverySocket?.close() } catch (_: Exception) {}
+        try { pingSocket?.close() } catch (_: Exception) {}
+        discoverySocket = null
+        pingSocket = null
+        try {
+            if (multicastLock?.isHeld == true) multicastLock?.release()
+        } catch (_: Exception) {}
+        multicastLock = null
+    }
+}

@@ -1,0 +1,621 @@
+package com.languard.drop
+
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
+import androidx.documentfile.provider.DocumentFile
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.UUID
+import java.util.zip.Deflater
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+class FileDropEngine(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val deviceNameProvider: () -> String
+) {
+    companion object {
+        const val FILE_DROP_PORT = 45457
+        private const val CHUNK_SIZE = 256 * 1024
+    }
+
+    private val _transfers = MutableStateFlow<List<TransferItem>>(emptyList())
+    val transfers: StateFlow<List<TransferItem>> = _transfers.asStateFlow()
+
+    private var serverSocket: ServerSocket? = null
+    private var serverJob: Job? = null
+
+    fun startServer() {
+        stopServer()
+        serverJob = scope.launch(Dispatchers.IO) {
+            try {
+                val srv = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(FILE_DROP_PORT))
+                }
+                serverSocket = srv
+                while (isActive && !srv.isClosed) {
+                    val client = srv.accept()
+                    scope.launch(Dispatchers.IO) {
+                        handleIncomingConnection(client)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun stopServer() {
+        serverJob?.cancel()
+        serverJob = null
+        try { serverSocket?.close() } catch (_: Exception) {}
+        serverSocket = null
+    }
+
+    private fun upsertTransfer(item: TransferItem) {
+        val current = _transfers.value.toMutableList()
+        val idx = current.indexOfFirst { it.transferId == item.transferId }
+        if (idx >= 0) {
+            current[idx] = item
+        } else {
+            current.add(0, item)
+            if (current.size > 40) {
+                current.subList(40, current.size).clear()
+            }
+        }
+        _transfers.value = current
+    }
+
+    private fun readLineUtf8(input: InputStream): String? {
+        val baos = ByteArrayOutputStream()
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (baos.size() == 0) null else baos.toString("UTF-8")
+            }
+            if (b == '\n'.code) {
+                return baos.toString("UTF-8").trimEnd('\r')
+            }
+            baos.write(b)
+        }
+    }
+
+    private fun sanitizeName(raw: String, fallback: String = "received_file"): String {
+        val leaf = raw.replace('\\', '/').substringAfterLast('/').trim()
+        val clean = leaf.replace(Regex("[^a-zA-Z0-9._\\- ()\\[\\]+]"), "_")
+        return if (clean.isBlank() || clean == "." || clean == "..") fallback else clean
+    }
+
+    private fun sanitizeRelPath(raw: String): List<String> {
+        return raw.replace('\\', '/')
+            .split('/')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != "." && it != ".." }
+    }
+
+    private data class DestFileHandle(val output: OutputStream, val uri: Uri?)
+
+    private fun openReceiveOutput(subFolder: String?, filename: String): DestFileHandle {
+        val cleanName = sanitizeName(filename)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val relPath = buildString {
+                append(Environment.DIRECTORY_DOWNLOADS)
+                append("/LanGuard Drops")
+                if (!subFolder.isNullOrBlank()) {
+                    append("/")
+                    append(subFolder)
+                }
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, cleanName)
+                put(MediaStore.Downloads.RELATIVE_PATH, relPath)
+                put(MediaStore.Downloads.IS_PENDING, 0)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Cannot create download entry for $cleanName")
+            val out = resolver.openOutputStream(uri)
+                ?: throw IllegalStateException("Cannot open output stream for $cleanName")
+            DestFileHandle(BufferedOutputStream(out, CHUNK_SIZE), uri)
+        } else {
+            @Suppress("DEPRECATION")
+            val base = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "LanGuard Drops"
+            )
+            val dir = if (!subFolder.isNullOrBlank()) File(base, subFolder) else base
+            dir.mkdirs()
+            val file = File(dir, cleanName)
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            DestFileHandle(BufferedOutputStream(FileOutputStream(file), CHUNK_SIZE), uri)
+        }
+    }
+
+    private fun handleIncomingConnection(socket: Socket) {
+        val peerIp = socket.inetAddress.hostAddress ?: "Unknown"
+        var transferId = UUID.randomUUID().toString()
+        var progress: TransferItem? = null
+        try {
+            socket.tcpNoDelay = true
+            val input = BufferedInputStream(socket.getInputStream(), CHUNK_SIZE)
+            val headerLine = readLineUtf8(input) ?: return
+            val header = JSONObject(headerLine)
+
+            transferId = header.optString("transfer_id", transferId)
+            val kind = header.optString("kind", "file")
+            val filename = sanitizeName(header.optString("filename", "drop"), "drop")
+            val totalSize = header.optLong("size", 0L)
+            val fileCount = header.optLong("file_count", 1L).coerceAtLeast(1L)
+            val senderName = header.optString("sender_name", peerIp)
+            val isFolder = kind == "folder"
+
+            var item = TransferItem(
+                transferId = transferId,
+                filename = filename,
+                isFolder = isFolder,
+                filesTransferred = 0,
+                totalFiles = fileCount,
+                peerName = senderName,
+                peerIp = peerIp,
+                direction = "receive",
+                bytesTransferred = 0,
+                totalBytes = totalSize,
+                status = "transferring"
+            )
+            progress = item
+            upsertTransfer(item)
+
+            val buf = ByteArray(CHUNK_SIZE)
+            var receivedTotal = 0L
+            var lastUiUpdate = 0L
+
+            if (!isFolder) {
+                val handle = openReceiveOutput(null, filename)
+                handle.output.use { out ->
+                    var rem = totalSize
+                    while (rem > 0) {
+                        val toRead = minOf(rem, buf.size.toLong()).toInt()
+                        val n = input.read(buf, 0, toRead)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        rem -= n
+                        receivedTotal += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastUiUpdate > 150) {
+                            lastUiUpdate = now
+                            item = item.copy(bytesTransferred = receivedTotal)
+                            progress = item
+                            upsertTransfer(item)
+                        }
+                    }
+                    out.flush()
+                }
+                item = item.copy(
+                    bytesTransferred = receivedTotal,
+                    filesTransferred = 1,
+                    savedUri = handle.uri,
+                    status = if (receivedTotal >= totalSize) "completed" else "failed"
+                )
+                upsertTransfer(item)
+            } else {
+                for (i in 0 until fileCount) {
+                    val entryLine = readLineUtf8(input) ?: break
+                    val entryObj = JSONObject(entryLine)
+                    val relParts = sanitizeRelPath(entryObj.optString("rel_path", "file_$i"))
+                    val fSize = entryObj.optLong("size", 0L)
+                    val leafName = relParts.lastOrNull() ?: "file_$i"
+                    val subPath = if (relParts.size > 1) {
+                        "$filename/" + relParts.dropLast(1).joinToString("/")
+                    } else {
+                        filename
+                    }
+                    val handle = openReceiveOutput(subPath, leafName)
+                    handle.output.use { out ->
+                        var rem = fSize
+                        while (rem > 0) {
+                            val toRead = minOf(rem, buf.size.toLong()).toInt()
+                            val n = input.read(buf, 0, toRead)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            rem -= n
+                            receivedTotal += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastUiUpdate > 150) {
+                                lastUiUpdate = now
+                                item = item.copy(bytesTransferred = receivedTotal)
+                                progress = item
+                                upsertTransfer(item)
+                            }
+                        }
+                        out.flush()
+                    }
+                    item = item.copy(
+                        bytesTransferred = receivedTotal,
+                        filesTransferred = i + 1
+                    )
+                    progress = item
+                    if ((i + 1) % 3 == 0L || i + 1 == fileCount) {
+                        upsertTransfer(item)
+                    }
+                }
+                item = item.copy(
+                    status = if (receivedTotal >= totalSize) "completed" else "failed"
+                )
+                upsertTransfer(item)
+            }
+        } catch (e: Exception) {
+            progress?.let {
+                upsertTransfer(it.copy(status = "failed", errorMessage = e.message))
+            }
+        } finally {
+            try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun queryUriNameAndSize(uri: Uri): Pair<String, Long> {
+        var name = "file_${System.currentTimeMillis()}"
+        var size = -1L
+        try {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        name = cursor.getString(nameIdx)
+                    }
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        size = cursor.getLong(sizeIdx)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (size < 0L) {
+            try {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    if (afd.length >= 0L) size = afd.length
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return name to size.coerceAtLeast(0L)
+    }
+
+    suspend fun sendUris(peerIp: String, peerName: String, uris: List<Uri>) = withContext(Dispatchers.IO) {
+        for (uri in uris) {
+            sendSingleUri(peerIp, peerName, uri)
+        }
+    }
+
+    suspend fun sendSingleUri(peerIp: String, peerName: String, uri: Uri) = withContext(Dispatchers.IO) {
+        val (filename, totalSize) = queryUriNameAndSize(uri)
+        val transferId = UUID.randomUUID().toString()
+        var item = TransferItem(
+            transferId = transferId,
+            filename = filename,
+            isFolder = false,
+            filesTransferred = 0,
+            totalFiles = 1,
+            peerName = peerName,
+            peerIp = peerIp,
+            direction = "send",
+            bytesTransferred = 0,
+            totalBytes = totalSize,
+            status = "connecting"
+        )
+        upsertTransfer(item)
+
+        try {
+            Socket().use { socket ->
+                socket.tcpNoDelay = true
+                socket.connect(InetSocketAddress(peerIp.trim(), FILE_DROP_PORT), 8000)
+                val out = BufferedOutputStream(socket.getOutputStream(), CHUNK_SIZE)
+
+                val header = JSONObject().apply {
+                    put("transfer_id", transferId)
+                    put("kind", "file")
+                    put("filename", filename)
+                    put("size", totalSize)
+                    put("file_count", 1)
+                    put("sender_name", deviceNameProvider())
+                }.toString() + "\n"
+                out.write(header.toByteArray(Charsets.UTF_8))
+                out.flush()
+
+                item = item.copy(status = "transferring")
+                upsertTransfer(item)
+
+                val buf = ByteArray(CHUNK_SIZE)
+                var sent = 0L
+                var lastUiUpdate = 0L
+                val input = context.contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Cannot read selected file")
+                input.use { stream ->
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        sent += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastUiUpdate > 150) {
+                            lastUiUpdate = now
+                            item = item.copy(bytesTransferred = sent)
+                            upsertTransfer(item)
+                        }
+                    }
+                }
+                out.flush()
+                item = item.copy(
+                    bytesTransferred = sent,
+                    totalBytes = maxOf(totalSize, sent),
+                    filesTransferred = 1,
+                    status = "completed"
+                )
+                upsertTransfer(item)
+            }
+        } catch (e: Exception) {
+            upsertTransfer(item.copy(status = "failed", errorMessage = e.message))
+        }
+    }
+
+    private data class FolderDocEntry(val uri: Uri, val relPath: String, val size: Long)
+
+    private fun collectDocFiles(dir: DocumentFile, prefix: String, out: MutableList<FolderDocEntry>) {
+        for (child in dir.listFiles()) {
+            val name = child.name ?: continue
+            val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+            if (child.isDirectory) {
+                collectDocFiles(child, rel, out)
+            } else if (child.isFile) {
+                out.add(FolderDocEntry(child.uri, rel, child.length().coerceAtLeast(0L)))
+            }
+        }
+    }
+
+    suspend fun sendFolderTree(peerIp: String, peerName: String, treeUri: Uri) = withContext(Dispatchers.IO) {
+        val rootDoc = DocumentFile.fromTreeUri(context, treeUri) ?: return@withContext
+        val folderName = sanitizeName(rootDoc.name ?: "SharedFolder", "SharedFolder")
+        val transferId = UUID.randomUUID().toString()
+
+        val entries = mutableListOf<FolderDocEntry>()
+        collectDocFiles(rootDoc, "", entries)
+        if (entries.isEmpty()) return@withContext
+
+        val totalBytes = entries.sumOf { it.size }
+        val totalFiles = entries.size.toLong()
+
+        var item = TransferItem(
+            transferId = transferId,
+            filename = folderName,
+            isFolder = true,
+            filesTransferred = 0,
+            totalFiles = totalFiles,
+            peerName = peerName,
+            peerIp = peerIp,
+            direction = "send",
+            bytesTransferred = 0,
+            totalBytes = totalBytes,
+            status = "connecting"
+        )
+        upsertTransfer(item)
+
+        try {
+            Socket().use { socket ->
+                socket.tcpNoDelay = true
+                socket.connect(InetSocketAddress(peerIp.trim(), FILE_DROP_PORT), 8000)
+                val out = BufferedOutputStream(socket.getOutputStream(), CHUNK_SIZE)
+
+                val header = JSONObject().apply {
+                    put("transfer_id", transferId)
+                    put("kind", "folder")
+                    put("filename", folderName)
+                    put("size", totalBytes)
+                    put("file_count", totalFiles)
+                    put("sender_name", deviceNameProvider())
+                }.toString() + "\n"
+                out.write(header.toByteArray(Charsets.UTF_8))
+                out.flush()
+
+                item = item.copy(status = "transferring")
+                upsertTransfer(item)
+
+                val buf = ByteArray(CHUNK_SIZE)
+                var sentTotal = 0L
+                var lastUiUpdate = 0L
+
+                entries.forEachIndexed { idx, entry ->
+                    val entryJson = JSONObject().apply {
+                        put("rel_path", entry.relPath)
+                        put("size", entry.size)
+                    }.toString() + "\n"
+                    out.write(entryJson.toByteArray(Charsets.UTF_8))
+
+                    context.contentResolver.openInputStream(entry.uri)?.use { stream ->
+                        var rem = entry.size
+                        while (rem > 0) {
+                            val toRead = minOf(rem, buf.size.toLong()).toInt()
+                            val n = stream.read(buf, 0, toRead)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            rem -= n
+                            sentTotal += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastUiUpdate > 150) {
+                                lastUiUpdate = now
+                                item = item.copy(bytesTransferred = sentTotal)
+                                upsertTransfer(item)
+                            }
+                        }
+                    }
+                    item = item.copy(
+                        bytesTransferred = sentTotal,
+                        filesTransferred = (idx + 1).toLong()
+                    )
+                    if ((idx + 1) % 3 == 0 || idx + 1 == entries.size) {
+                        upsertTransfer(item)
+                    }
+                }
+
+                out.flush()
+                item = item.copy(
+                    bytesTransferred = sentTotal,
+                    filesTransferred = totalFiles,
+                    status = "completed"
+                )
+                upsertTransfer(item)
+            }
+        } catch (e: Exception) {
+            upsertTransfer(item.copy(status = "failed", errorMessage = e.message))
+        }
+    }
+
+    /**
+     * Send an already-installed app directly like SHAREit:
+     * - Single-APK app: streams base.apk directly as <AppName>.apk
+     * - Split-APK app: packs base + splits into an uncompressed <AppName>.apks bundle
+     */
+    suspend fun sendInstalledApp(peerIp: String, peerName: String, app: InstalledAppInfo) = withContext(Dispatchers.IO) {
+        val safeBase = sanitizeName(app.label, app.packageName)
+        var tempBundle: File? = null
+        try {
+            val fileToSend: File
+            val sendName: String
+            if (!app.isSplit) {
+                fileToSend = File(app.sourceApkPath)
+                sendName = "$safeBase.apk"
+            } else {
+                sendName = "$safeBase.apks"
+                tempBundle = File(context.cacheDir, "${UUID.randomUUID()}.apks")
+                ZipOutputStream(BufferedOutputStream(FileOutputStream(tempBundle), CHUNK_SIZE)).use { zos ->
+                    zos.setLevel(Deflater.NO_COMPRESSION)
+                    val allParts = listOf(app.sourceApkPath) + app.splitApkPaths
+                    val buf = ByteArray(CHUNK_SIZE)
+                    allParts.forEachIndexed { idx, partPath ->
+                        val f = File(partPath)
+                        if (f.exists()) {
+                            val entryName = if (idx == 0) "base.apk" else f.name
+                            zos.putNextEntry(ZipEntry(entryName))
+                            FileInputStream(f).use { fis ->
+                                while (true) {
+                                    val n = fis.read(buf)
+                                    if (n <= 0) break
+                                    zos.write(buf, 0, n)
+                                }
+                            }
+                            zos.closeEntry()
+                        }
+                    }
+                }
+                fileToSend = tempBundle
+            }
+
+            val totalSize = fileToSend.length()
+            val transferId = UUID.randomUUID().toString()
+            var item = TransferItem(
+                transferId = transferId,
+                filename = sendName,
+                isFolder = false,
+                filesTransferred = 0,
+                totalFiles = 1,
+                peerName = peerName,
+                peerIp = peerIp,
+                direction = "send",
+                bytesTransferred = 0,
+                totalBytes = totalSize,
+                status = "connecting"
+            )
+            upsertTransfer(item)
+
+            Socket().use { socket ->
+                socket.tcpNoDelay = true
+                socket.connect(InetSocketAddress(peerIp.trim(), FILE_DROP_PORT), 8000)
+                val out = BufferedOutputStream(socket.getOutputStream(), CHUNK_SIZE)
+
+                val header = JSONObject().apply {
+                    put("transfer_id", transferId)
+                    put("kind", "file")
+                    put("filename", sendName)
+                    put("size", totalSize)
+                    put("file_count", 1)
+                    put("sender_name", deviceNameProvider())
+                }.toString() + "\n"
+                out.write(header.toByteArray(Charsets.UTF_8))
+                out.flush()
+
+                item = item.copy(status = "transferring")
+                upsertTransfer(item)
+
+                val buf = ByteArray(CHUNK_SIZE)
+                var sent = 0L
+                var lastUiUpdate = 0L
+                FileInputStream(fileToSend).use { fis ->
+                    while (true) {
+                        val n = fis.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        sent += n
+                        val now = System.currentTimeMillis()
+                        if (now - lastUiUpdate > 150) {
+                            lastUiUpdate = now
+                            item = item.copy(bytesTransferred = sent)
+                            upsertTransfer(item)
+                        }
+                    }
+                }
+                out.flush()
+                item = item.copy(
+                    bytesTransferred = sent,
+                    filesTransferred = 1,
+                    status = "completed"
+                )
+                upsertTransfer(item)
+            }
+        } catch (e: Exception) {
+            upsertTransfer(
+                TransferItem(
+                    transferId = UUID.randomUUID().toString(),
+                    filename = safeBase,
+                    peerName = peerName,
+                    peerIp = peerIp,
+                    direction = "send",
+                    status = "failed",
+                    errorMessage = e.message
+                )
+            )
+        } finally {
+            tempBundle?.delete()
+        }
+    }
+}
