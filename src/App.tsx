@@ -34,9 +34,11 @@ import type {
   GameProfile,
   LanHealthReport,
   PeerInfo,
+  PendingIncomingTransfer,
 } from "./types";
 
 type TabId = "lobby" | "games" | "fixer" | "files";
+type TransferFilter = "all" | "receive" | "send";
 
 function formatBytesPerSec(bps: number): string {
   if (bps < 1024) return `${bps} B/s`;
@@ -53,6 +55,7 @@ function formatBytes(b: number): string {
 
 export default function App() {
   const [tab, setTab] = useState<TabId>("lobby");
+  const [transferFilter, setTransferFilter] = useState<TransferFilter>("all");
   const [snap, setSnap] = useState<AppSnapshot | null>(null);
   const [health, setHealth] = useState<LanHealthReport | null>(null);
   const [profiles, setProfiles] = useState<GameProfile[]>([]);
@@ -127,7 +130,7 @@ export default function App() {
     refreshAll();
     api.runHealthCheck().then(setHealth).catch(() => {});
 
-    const timer = window.setInterval(refreshAll, 2000);
+    const timer = window.setInterval(refreshAll, 1500);
     const closeCtx = () => setCtxMenu(null);
     window.addEventListener("click", closeCtx);
 
@@ -141,6 +144,9 @@ export default function App() {
       }),
       listen<FileTransferProgress>("file-transfer-progress", () => {
         api.getTransfers().then(setTransfers).catch(() => {});
+      }),
+      listen<PendingIncomingTransfer>("incoming-transfer-request", () => {
+        api.getAppSnapshot().then(setSnap).catch(() => {});
       }),
     ];
 
@@ -253,6 +259,40 @@ export default function App() {
     }
   };
 
+  const handleRespondIncoming = async (
+    req: PendingIncomingTransfer,
+    accept: boolean,
+    trustSender = false
+  ) => {
+    try {
+      const updated = await api.respondIncomingTransfer(req.transfer_id, accept, trustSender);
+      setSnap(updated);
+      if (accept) {
+        setTab("files");
+        setTransferFilter("receive");
+        notify(
+          trustSender
+            ? `Accepted ${req.filename} & auto-accepting from ${req.sender_name} for 5 min.`
+            : `Receiving ${req.filename} from ${req.sender_name}...`,
+          "ok"
+        );
+      } else {
+        notify(`Rejected ${req.filename} from ${req.sender_name}.`, "info");
+      }
+    } catch (e) {
+      notify(String(e), "warn");
+    }
+  };
+
+  const receivedCount = transfers.filter((t) => t.direction === "receive").length;
+  const sentCount = transfers.filter((t) => t.direction === "send").length;
+  const visibleTransfers =
+    transferFilter === "all"
+      ? transfers
+      : transfers.filter((t) => t.direction === transferFilter);
+
+  const activeIncoming = snap?.pending_incoming?.[0] ?? null;
+
   return (
     <div className="flex flex-col h-screen bg-surface-950 text-slate-100">
       {/* TOP BAR */}
@@ -294,7 +334,6 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {/* Master Data Blocker Toggle */}
           <button
             onClick={handleToggleDataBlock}
             title="Toggle Windows WFP LAN-Only Data Blocker"
@@ -315,7 +354,6 @@ export default function App() {
             )}
           </button>
 
-          {/* 30s Auth Peek */}
           {snap?.data_blocker_active && (
             <button
               onClick={async () => {
@@ -413,14 +451,14 @@ export default function App() {
 
         {/* CONTENT VIEWPORT */}
         <main className="flex-1 overflow-y-auto p-5">
-          {/* TAB 1: LOBBY & PEERS (RADMIN STYLE) */}
+          {/* TAB 1: LOBBY & PEERS */}
           {tab === "lobby" && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <div>
                   <h2 className="text-lg font-bold text-white">LAN Peers &amp; Active Game Servers</h2>
                   <p className="text-xs text-slate-400">
-                    Right-click any PC to copy IPv4, Ping in CMD (bypassing Radmin/VPN), or send files/game folders over LAN.
+                    Right-click any PC or Phone to copy IPv4, Ping in CMD (bypassing Radmin/VPN), or send files/game folders over LAN.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -445,7 +483,7 @@ export default function App() {
                 <table className="w-full text-left text-xs">
                   <thead className="bg-surface-800/80 text-slate-400 uppercase text-[10px] tracking-wider border-b border-surface-700">
                     <tr>
-                      <th className="px-4 py-3">Player / PC</th>
+                      <th className="px-4 py-3">Player / Device</th>
                       <th className="px-4 py-3">LAN IPv4</th>
                       <th className="px-4 py-3">Ping / Jitter</th>
                       <th className="px-4 py-3">Data Shield</th>
@@ -460,7 +498,7 @@ export default function App() {
                           <Radio className="w-7 h-7 mx-auto mb-2 text-emerald-500/60 animate-pulse" />
                           <div className="font-medium text-slate-300">Scanning local Wi-Fi / LAN subnet...</div>
                           <div className="text-[11px] mt-1">
-                            Open LanGuard on another PC on the same hotspot/router and click <strong>Refresh</strong> (or click <strong>Quick Fix LAN &amp; Ping</strong> on both PCs).
+                            Open LanGuard on another PC or Android phone on the same Wi-Fi/hotspot and click <strong>Refresh</strong>.
                           </div>
                         </td>
                       </tr>
@@ -566,7 +604,7 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB 2: SMART AUTH, EPHEMERAL GAME UNBLOCKER & PROFILES */}
+          {/* TAB 2: SMART AUTH & GAMES */}
           {tab === "games" && (
             <div className="space-y-5">
               <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 space-y-3">
@@ -884,7 +922,6 @@ export default function App() {
                   </p>
                 </div>
 
-                {/* Mode & Band selectors */}
                 <div className="grid grid-cols-2 gap-3 text-xs">
                   <div className="space-y-1">
                     <label className="text-[11px] text-slate-400 font-medium">Hotspot Mode</label>
@@ -974,7 +1011,7 @@ export default function App() {
 
                 {hotspotMode === "offline_direct" && (
                   <div className="px-3 py-2 rounded-lg bg-sky-950/60 border border-sky-500/30 text-sky-200 text-[11px]">
-                    <strong>Laptop tip:</strong> Offline Wi-Fi Direct now suppresses WPS discovery, and if another Windows laptop still shows a PIN box, click <strong>&quot;Connect using a security key instead&quot;</strong> right under the PIN box and type the WPA2 password.
+                    <strong>Laptop tip:</strong> Offline Wi-Fi Direct suppresses WPS discovery. If another Windows laptop still shows a PIN box, click <strong>&quot;Connect using a security key instead&quot;</strong> under the PIN box and type the WPA2 password.
                   </div>
                 )}
 
@@ -1002,7 +1039,7 @@ export default function App() {
                 <div>
                   <h2 className="text-lg font-bold text-white">LAN File &amp; Game Folder Drop</h2>
                   <p className="text-xs text-slate-400">
-                    Pick a single file or an entire game folder (no zipping needed!) and stream it directly over Wi-Fi/LAN at full speed — 0 B mobile data used.
+                    Pick a single file or an entire game folder (no zipping needed!) and stream directly to PCs or Android phones over LAN — 0 B internet used.
                   </p>
                 </div>
                 <button
@@ -1014,7 +1051,6 @@ export default function App() {
               </div>
 
               <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 space-y-3">
-                {/* Row 1: Target peer selector + IP input */}
                 <div className="grid grid-cols-12 gap-2">
                   <select
                     value={snap?.peers.some((p) => p.ip === dropPeerIp) ? dropPeerIp : ""}
@@ -1038,7 +1074,6 @@ export default function App() {
                   />
                 </div>
 
-                {/* Row 2: Native Windows File / Folder Picker + Path + Send */}
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     onClick={handlePickDropFile}
@@ -1088,45 +1123,99 @@ export default function App() {
                 </div>
               </div>
 
+              {/* SENT / RECEIVED / ALL TABS */}
+              <div className="flex items-center gap-2">
+                {(
+                  [
+                    { id: "all", label: `All (${transfers.length})` },
+                    { id: "receive", label: `Received (${receivedCount})` },
+                    { id: "send", label: `Sent (${sentCount})` },
+                  ] as const
+                ).map((t) => (
+                  <button
+                    key={t.id}
+                    onClick={() => setTransferFilter(t.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
+                      transferFilter === t.id
+                        ? "bg-emerald-500/20 border-emerald-500/50 text-emerald-300"
+                        : "bg-surface-900 border-surface-700 text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+
               <div className="space-y-2">
-                {transfers.map((t) => {
-                  const pct =
-                    t.total_bytes > 0
-                      ? Math.min(100, Math.round((t.bytes_transferred / t.total_bytes) * 100))
-                      : 0;
-                  return (
-                    <div
-                      key={t.transfer_id}
-                      className="p-3 rounded-lg bg-surface-900 border border-surface-700 space-y-1.5 text-xs"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-white flex items-center gap-2">
-                          {t.direction === "send" ? "↑ Sending" : "↓ Receiving"} {t.filename}
-                          {t.is_folder && (
-                            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-mono">
-                              FOLDER • {t.files_transferred}/{t.total_files} files
+                {visibleTransfers.length === 0 ? (
+                  <div className="p-6 rounded-xl bg-surface-900 border border-surface-700 text-center text-xs text-slate-400">
+                    No {transferFilter === "all" ? "" : transferFilter === "receive" ? "received " : "sent "}transfers yet.
+                  </div>
+                ) : (
+                  visibleTransfers.map((t) => {
+                    const pct =
+                      t.total_bytes > 0
+                        ? Math.min(100, Math.round((t.bytes_transferred / t.total_bytes) * 100))
+                        : t.status === "completed"
+                        ? 100
+                        : 0;
+                    const isRecv = t.direction === "receive";
+                    const statusColor =
+                      t.status === "rejected" || t.status === "incomplete"
+                        ? "text-rose-400"
+                        : t.status === "waiting_approval"
+                        ? "text-amber-300"
+                        : "text-emerald-400";
+                    return (
+                      <div
+                        key={t.transfer_id}
+                        className="p-3 rounded-lg bg-surface-900 border border-surface-700 space-y-1.5 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-white flex items-center gap-2 min-w-0">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                                isRecv
+                                  ? "bg-sky-500/20 text-sky-300 border border-sky-500/30"
+                                  : "bg-indigo-500/20 text-indigo-300 border border-indigo-500/30"
+                              }`}
+                            >
+                              {isRecv ? "RECEIVED" : "SENT"}
                             </span>
-                          )}
-                        </span>
-                        <span className="text-slate-400 font-mono">
-                          {formatBytes(t.bytes_transferred)} / {formatBytes(t.total_bytes)} ({pct}%)
-                        </span>
+                            <span className="truncate">{t.filename}</span>
+                            {t.is_folder && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-mono shrink-0">
+                                FOLDER • {t.files_transferred}/{t.total_files} files
+                              </span>
+                            )}
+                          </span>
+                          <span className="text-slate-400 font-mono shrink-0">
+                            {formatBytes(t.bytes_transferred)} / {formatBytes(t.total_bytes)} ({pct}%)
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-surface-800 overflow-hidden">
+                          <div
+                            className={`h-full transition-all ${
+                              t.status === "rejected" ? "bg-rose-500" : "bg-emerald-500"
+                            }`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        <div className="text-[11px] text-slate-400 flex justify-between items-center">
+                          <span className="flex items-center gap-1.5">
+                            <span className="text-slate-300 font-medium">
+                              {isRecv ? "From:" : "To:"} {t.peer_name}
+                            </span>
+                            <span className="font-mono text-slate-500">({t.peer_ip})</span>
+                          </span>
+                          <span className={`uppercase font-semibold ${statusColor}`}>
+                            {t.status.replace("_", " ")}
+                          </span>
+                        </div>
                       </div>
-                      <div className="w-full h-1.5 rounded-full bg-surface-800 overflow-hidden">
-                        <div
-                          className="h-full bg-emerald-500 transition-all"
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                      <div className="text-[11px] text-slate-400 flex justify-between">
-                        <span>
-                          Peer: {t.peer_name} ({t.peer_ip})
-                        </span>
-                        <span className="uppercase text-emerald-400">{t.status}</span>
-                      </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })
+                )}
               </div>
             </div>
           )}
@@ -1155,11 +1244,66 @@ export default function App() {
         </div>
         <div className="flex items-center gap-3 text-slate-400">
           <span className="text-emerald-400">● Dead-Man&apos;s Switch: Armed (Dynamic WFP + SSID Guard)</span>
-          <span>v1.2.0</span>
+          <span>v1.3.0</span>
         </div>
       </footer>
 
-      {/* RIGHT-CLICK CONTEXT MENU (RADMIN STYLE) */}
+      {/* INCOMING TRANSFER CONFIRMATION MODAL (ALLOW / REJECT) */}
+      {activeIncoming && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-surface-900 border border-emerald-500/40 shadow-2xl p-5 space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-center shrink-0">
+                {activeIncoming.is_folder ? (
+                  <Folder className="w-5 h-5 text-amber-400" />
+                ) : (
+                  <HardDriveUpload className="w-5 h-5 text-emerald-400" />
+                )}
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-white">Incoming LAN Transfer</h3>
+                <p className="text-xs text-slate-400">
+                  <strong className="text-emerald-300">{activeIncoming.sender_name}</strong>{" "}
+                  <span className="font-mono text-slate-500">({activeIncoming.sender_ip})</span> wants to send you:
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-surface-950 border border-surface-700 space-y-1">
+              <div className="text-sm font-semibold text-white break-all">
+                {activeIncoming.filename}
+              </div>
+              <div className="text-xs text-slate-400 font-mono">
+                {formatBytes(activeIncoming.total_bytes)}
+                {activeIncoming.is_folder ? ` • Folder (${activeIncoming.file_count} files)` : " • File"}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                onClick={() => handleRespondIncoming(activeIncoming, false, false)}
+                className="px-3.5 py-2 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-300 text-xs font-semibold"
+              >
+                Reject
+              </button>
+              <button
+                onClick={() => handleRespondIncoming(activeIncoming, true, true)}
+                className="px-3.5 py-2 rounded-lg bg-sky-600/20 hover:bg-sky-600/35 border border-sky-500/40 text-sky-300 text-xs font-semibold"
+              >
+                Allow &amp; Trust 5 min
+              </button>
+              <button
+                onClick={() => handleRespondIncoming(activeIncoming, true, false)}
+                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
+              >
+                Allow
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* RIGHT-CLICK CONTEXT MENU */}
       {ctxMenu && (
         <div
           style={{ top: ctxMenu.y, left: ctxMenu.x }}

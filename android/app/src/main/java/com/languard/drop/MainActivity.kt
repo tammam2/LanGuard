@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.OpenInNew
@@ -46,6 +48,8 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.VideoFile
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -57,6 +61,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -92,12 +97,15 @@ import java.io.File
 
 private val BgDark = Color(0xFF090D16)
 private val CardDark = Color(0xFF111827)
+private val CardElevated = Color(0xFF161F31)
 private val CardBorder = Color(0xFF1F2937)
 private val Emerald = Color(0xFF10B981)
 private val Sky = Color(0xFF38BDF8)
 private val Amber = Color(0xFFF59E0B)
 private val Violet = Color(0xFFA78BFA)
 private val Rose = Color(0xFFF43F5E)
+
+private enum class TransferTab { ALL, RECEIVED, SENT }
 
 class MainActivity : ComponentActivity() {
     private lateinit var discovery: LanDiscoveryEngine
@@ -186,13 +194,14 @@ fun LanGuardDropScreen(
     val localIp by discovery.localIp.collectAsState()
     val peers by discovery.peers.collectAsState()
     val transfers by fileDrop.transfers.collectAsState()
+    val pendingIncoming by fileDrop.pendingIncoming.collectAsState()
     val pendingShared by pendingSharedUrisFlow.collectAsState()
 
     var targetIp by remember { mutableStateOf("") }
     var targetName by remember { mutableStateOf("") }
     var showAppPicker by remember { mutableStateOf(false) }
+    var selectedTab by remember { mutableStateOf(TransferTab.ALL) }
 
-    // Auto-select first discovered peer if user hasn't picked one yet
     LaunchedEffect(peers) {
         if (targetIp.isBlank() && peers.isNotEmpty()) {
             targetIp = peers.first().ip
@@ -210,40 +219,161 @@ fun LanGuardDropScreen(
         return ip to name
     }
 
-    // 1. Gallery Picker (Photos & Videos — multi-select)
     val galleryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(50)
     ) { uris ->
         if (uris.isNotEmpty()) {
             val target = requireTargetIp() ?: return@rememberLauncherForActivityResult
-            scope.launch {
-                fileDrop.sendUris(target.first, target.second, uris)
-            }
+            scope.launch { fileDrop.sendUris(target.first, target.second, uris) }
         }
     }
 
-    // 2. Files Picker (Single or multiple files of any type)
     val filesPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) {
             val target = requireTargetIp() ?: return@rememberLauncherForActivityResult
-            scope.launch {
-                fileDrop.sendUris(target.first, target.second, uris)
-            }
+            scope.launch { fileDrop.sendUris(target.first, target.second, uris) }
         }
     }
 
-    // 3. Folder Picker (Entire folder, uncompressed, recursive)
     val folderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
         if (treeUri != null) {
             val target = requireTargetIp() ?: return@rememberLauncherForActivityResult
-            scope.launch {
-                fileDrop.sendFolderTree(target.first, target.second, treeUri)
-            }
+            scope.launch { fileDrop.sendFolderTree(target.first, target.second, treeUri) }
         }
+    }
+
+    val receivedCount = transfers.count { it.direction == "receive" }
+    val sentCount = transfers.count { it.direction == "send" }
+    val visibleTransfers = when (selectedTab) {
+        TransferTab.ALL -> transfers
+        TransferTab.RECEIVED -> transfers.filter { it.direction == "receive" }
+        TransferTab.SENT -> transfers.filter { it.direction == "send" }
+    }
+
+    // INCOMING TRANSFER CONFIRMATION DIALOG (ALLOW / REJECT)
+    val activeIncoming = pendingIncoming.firstOrNull()
+    if (activeIncoming != null) {
+        AlertDialog(
+            onDismissRequest = { /* Require explicit Allow or Reject */ },
+            containerColor = CardElevated,
+            shape = RoundedCornerShape(18.dp),
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Emerald.copy(alpha = 0.16f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            if (activeIncoming.isFolder) Icons.Default.Folder else Icons.Default.InsertDriveFile,
+                            contentDescription = null,
+                            tint = if (activeIncoming.isFolder) Amber else Emerald,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        "Incoming Transfer",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 17.sp
+                    )
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "${activeIncoming.senderName} (${activeIncoming.senderIp}) wants to send you:",
+                        color = Color(0xFFCBD5E1),
+                        fontSize = 13.sp
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(BgDark)
+                            .border(1.dp, CardBorder, RoundedCornerShape(12.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            activeIncoming.filename,
+                            color = Color.White,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val meta = buildString {
+                            append(formatBytes(activeIncoming.totalBytes))
+                            if (activeIncoming.isFolder) {
+                                append(" • Folder (${activeIncoming.fileCount} files)")
+                            }
+                        }
+                        Text(
+                            meta,
+                            color = Emerald,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            fileDrop.respondToIncoming(
+                                activeIncoming.transferId,
+                                accept = true,
+                                trustSender5Min = true
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            "Allow & Auto-Accept from ${activeIncoming.senderName} (5 min)",
+                            color = Sky,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        fileDrop.respondToIncoming(
+                            activeIncoming.transferId,
+                            accept = true,
+                            trustSender5Min = false
+                        )
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Emerald),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Allow", color = BgDark, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = {
+                        fileDrop.respondToIncoming(
+                            activeIncoming.transferId,
+                            accept = false,
+                            trustSender5Min = false
+                        )
+                    },
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Reject", color = Rose, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        )
     }
 
     Scaffold(
@@ -252,44 +382,45 @@ fun LanGuardDropScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
+                .statusBarsPadding()
                 .padding(innerPadding)
                 .padding(horizontal = 16.dp),
-            contentPadding = PaddingValues(top = 14.dp, bottom = 28.dp),
+            contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // HEADER
+            // POLISHED HEADER (Refresh button properly aligned inside screen)
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Emerald.copy(alpha = 0.16f))
-                                .border(1.dp, Emerald.copy(alpha = 0.45f), RoundedCornerShape(10.dp)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Default.Shield, contentDescription = null, tint = Emerald)
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column {
-                            Text(
-                                "LanGuard Drop",
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 18.sp
-                            )
-                            Text(
-                                "My LAN IP: $localIp • 0 B Internet",
-                                color = Emerald,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 12.sp
-                            )
-                        }
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Emerald.copy(alpha = 0.16f))
+                            .border(1.dp, Emerald.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Shield, contentDescription = null, tint = Emerald)
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "LanGuard Drop",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp,
+                            maxLines = 1
+                        )
+                        Text(
+                            "$localIp • LAN Only",
+                            color = Emerald,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                     IconButton(
                         onClick = {
@@ -297,24 +428,25 @@ fun LanGuardDropScreen(
                             Toast.makeText(context, "Scanning LAN...", Toast.LENGTH_SHORT).show()
                         },
                         modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(CardDark)
-                            .border(1.dp, CardBorder, RoundedCornerShape(10.dp))
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(CardElevated)
+                            .border(1.dp, CardBorder, RoundedCornerShape(12.dp))
                     ) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = Color.White)
                     }
                 }
             }
 
-            // PENDING SHARE INTENT BANNER (if opened via Android Share Menu)
+            // PENDING SHARE INTENT BANNER
             if (pendingShared.isNotEmpty()) {
                 item {
                     Surface(
                         color = Emerald.copy(alpha = 0.15f),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .border(1.dp, Emerald.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                            .border(1.dp, Emerald.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
                     ) {
                         Row(
                             modifier = Modifier.padding(12.dp),
@@ -348,7 +480,7 @@ fun LanGuardDropScreen(
                             ) {
                                 Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Send Now", fontSize = 12.sp, color = BgDark, fontWeight = FontWeight.Bold)
+                                Text("Send", fontSize = 12.sp, color = BgDark, fontWeight = FontWeight.Bold)
                             }
                             IconButton(onClick = onClearShared) {
                                 Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = Color.LightGray)
@@ -358,7 +490,7 @@ fun LanGuardDropScreen(
                 }
             }
 
-            // DISCOVERED LAN DEVICES (PCs & PHONES)
+            // DISCOVERED LAN DEVICES
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
@@ -389,19 +521,20 @@ fun LanGuardDropScreen(
                                 val isAndroid = peer.hostname.equals("Android", ignoreCase = true)
                                 Column(
                                     modifier = Modifier
-                                        .width(156.dp)
-                                        .clip(RoundedCornerShape(12.dp))
+                                        .width(164.dp)
+                                        .clip(RoundedCornerShape(14.dp))
                                         .background(if (selected) Emerald.copy(alpha = 0.16f) else CardDark)
                                         .border(
-                                            1.dp,
+                                            if (selected) 1.5.dp else 1.dp,
                                             if (selected) Emerald else CardBorder,
-                                            RoundedCornerShape(12.dp)
+                                            RoundedCornerShape(14.dp)
                                         )
                                         .clickable {
                                             targetIp = peer.ip
                                             targetName = peer.username
                                         }
-                                        .padding(12.dp)
+                                        .padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Icon(
@@ -414,13 +547,12 @@ fun LanGuardDropScreen(
                                         Text(
                                             peer.username,
                                             color = Color.White,
-                                            fontWeight = FontWeight.SemiBold,
+                                            fontWeight = FontWeight.Bold,
                                             fontSize = 13.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    Spacer(Modifier.height(4.dp))
                                     Text(
                                         peer.ip,
                                         color = Color(0xFFCBD5E1),
@@ -430,7 +562,8 @@ fun LanGuardDropScreen(
                                     Text(
                                         if (peer.pingMs != null) "${peer.pingMs} ms • Ready" else "Online",
                                         color = Emerald,
-                                        fontSize = 11.sp
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium
                                     )
                                 }
                             }
@@ -443,6 +576,7 @@ fun LanGuardDropScreen(
                         label = { Text("Target Device IP", fontSize = 12.sp) },
                         placeholder = { Text("e.g. 192.168.137.1", fontSize = 12.sp) },
                         singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth(),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = Emerald,
@@ -454,11 +588,11 @@ fun LanGuardDropScreen(
                 }
             }
 
-            // 4 SHAREIT-STYLE QUICK SEND TILES
+            // SYMMETRICAL 2x2 QUICK SEND TILES
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "Send Over LAN (No Internet)",
+                        "Send Over LAN (0 B Internet)",
                         color = Color(0xFF94A3B8),
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
@@ -499,7 +633,7 @@ fun LanGuardDropScreen(
                         QuickSendTile(
                             modifier = Modifier.weight(1f),
                             title = "Folder",
-                            subtitle = "Send As-Is (No Zip)",
+                            subtitle = "Whole Folder",
                             icon = Icons.Default.Folder,
                             accent = Amber
                         ) {
@@ -522,47 +656,79 @@ fun LanGuardDropScreen(
                 }
             }
 
-            // TRANSFERS HEADER
+            // TRANSFERS HEADER + ALL / RECEIVED / SENT TABS
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        "Transfers (${transfers.size})",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        "Saves to Downloads/LanGuard Drops",
-                        color = Color(0xFF64748B),
-                        fontSize = 11.sp
-                    )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Transfers",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            "Downloads/LanGuard Drops",
+                            color = Color(0xFF64748B),
+                            fontSize = 11.sp
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        TransferFilterChip(
+                            modifier = Modifier.weight(1f),
+                            label = "All (${transfers.size})",
+                            selected = selectedTab == TransferTab.ALL,
+                            accent = Emerald,
+                            onClick = { selectedTab = TransferTab.ALL }
+                        )
+                        TransferFilterChip(
+                            modifier = Modifier.weight(1f),
+                            label = "Received ($receivedCount)",
+                            selected = selectedTab == TransferTab.RECEIVED,
+                            accent = Sky,
+                            onClick = { selectedTab = TransferTab.RECEIVED }
+                        )
+                        TransferFilterChip(
+                            modifier = Modifier.weight(1f),
+                            label = "Sent ($sentCount)",
+                            selected = selectedTab == TransferTab.SENT,
+                            accent = Violet,
+                            onClick = { selectedTab = TransferTab.SENT }
+                        )
+                    }
                 }
             }
 
-            if (transfers.isEmpty()) {
+            if (visibleTransfers.isEmpty()) {
                 item {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(14.dp))
                             .background(CardDark)
-                            .border(1.dp, CardBorder, RoundedCornerShape(12.dp))
-                            .padding(20.dp),
+                            .border(1.dp, CardBorder, RoundedCornerShape(14.dp))
+                            .padding(22.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            "Ready to send or receive files, photos, folders, and APKs at full Wi-Fi speed.",
+                            when (selectedTab) {
+                                TransferTab.ALL -> "Ready to send or receive files, photos, folders, and APKs at full Wi-Fi speed."
+                                TransferTab.RECEIVED -> "No received files yet."
+                                TransferTab.SENT -> "No sent files yet."
+                            },
                             color = Color(0xFF64748B),
                             fontSize = 12.sp
                         )
                     }
                 }
             } else {
-                items(transfers, key = { it.transferId }) { t ->
+                items(visibleTransfers, key = { it.transferId }) { t ->
                     TransferCard(
                         item = t,
                         onInstall = { uri ->
@@ -579,7 +745,6 @@ fun LanGuardDropScreen(
         }
     }
 
-    // INSTALLED APPS PICKER BOTTOM SHEET (SHAREit-style)
     if (showAppPicker) {
         ModalBottomSheet(
             onDismissRequest = { showAppPicker = false },
@@ -594,10 +759,40 @@ fun LanGuardDropScreen(
                             fileDrop.sendInstalledApp(target.first, target.second, app)
                         }
                     }
-                },
-                onClose = { showAppPicker = false }
+                }
             )
         }
+    }
+}
+
+@Composable
+private fun TransferFilterChip(
+    modifier: Modifier = Modifier,
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = modifier
+            .height(36.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) accent.copy(alpha = 0.18f) else CardDark)
+            .border(
+                1.dp,
+                if (selected) accent.copy(alpha = 0.7f) else CardBorder,
+                RoundedCornerShape(10.dp)
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = if (selected) accent else Color(0xFF94A3B8),
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1
+        )
     }
 }
 
@@ -612,11 +807,12 @@ private fun QuickSendTile(
 ) {
     Row(
         modifier = modifier
+            .height(76.dp)
             .clip(RoundedCornerShape(14.dp))
-            .background(CardDark)
-            .border(1.dp, CardBorder, RoundedCornerShape(14.dp))
+            .background(CardElevated)
+            .border(1.dp, accent.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
-            .padding(14.dp),
+            .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
@@ -629,9 +825,22 @@ private fun QuickSendTile(
             Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(22.dp))
         }
         Spacer(Modifier.width(10.dp))
-        Column {
-            Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-            Text(subtitle, color = Color(0xFF94A3B8), fontSize = 11.sp)
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                title,
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                fontSize = 14.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                subtitle,
+                color = Color(0xFF94A3B8),
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -646,36 +855,95 @@ private fun TransferCard(
         (item.bytesTransferred.toFloat() / item.totalBytes.toFloat()).coerceIn(0f, 1f)
     } else if (item.status == "completed") 1f else 0f
 
-    val isApk = item.filename.endsWith(".apk", ignoreCase = true) ||
-        item.filename.endsWith(".apks", ignoreCase = true)
+    val lower = item.filename.lowercase()
+    val isApk = lower.endsWith(".apk") || lower.endsWith(".apks")
+    val isVideo = lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".mov")
+    val isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp")
+    val isRecv = item.direction == "receive"
+
+    val icon = when {
+        item.isFolder -> Icons.Default.Folder
+        isApk -> Icons.Default.Android
+        isVideo -> Icons.Default.VideoFile
+        isImage -> Icons.Default.Image
+        else -> Icons.Default.InsertDriveFile
+    }
+    val iconColor = when {
+        item.isFolder -> Amber
+        isApk -> Violet
+        isVideo || isImage -> Sky
+        else -> Emerald
+    }
+
+    val statusColor = when (item.status) {
+        "failed", "rejected" -> Rose
+        "waiting_approval" -> Amber
+        else -> Emerald
+    }
+    val statusText = when (item.status) {
+        "waiting_approval" -> "Waiting..."
+        "rejected" -> "Rejected"
+        "failed" -> "Failed"
+        else -> "${(pct * 100).toInt()}%"
+    }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(14.dp))
             .background(CardDark)
-            .border(1.dp, CardBorder, RoundedCornerShape(12.dp))
+            .border(1.dp, CardBorder, RoundedCornerShape(14.dp))
             .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(iconColor.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(icon, contentDescription = null, tint = iconColor, modifier = Modifier.size(20.dp))
+            }
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.filename,
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = if (isRecv) "From: ${item.peerName}" else "To: ${item.peerName}",
+                        color = if (isRecv) Sky else Violet,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "• ${formatBytes(item.totalBytes)}",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 11.sp,
+                        maxLines = 1
+                    )
+                }
+            }
+
             Text(
-                text = (if (item.direction == "send") "↑ " else "↓ ") + item.filename,
-                color = Color.White,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 13.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = "${(pct * 100).toInt()}%",
-                color = if (item.status == "failed") Rose else Emerald,
+                text = statusText,
+                color = statusColor,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold
@@ -686,9 +954,9 @@ private fun TransferCard(
             progress = { pct },
             modifier = Modifier
                 .fillMaxWidth()
-                .height(6.dp)
+                .height(5.dp)
                 .clip(CircleShape),
-            color = if (item.status == "failed") Rose else Emerald,
+            color = statusColor,
             trackColor = Color(0xFF1E293B)
         )
 
@@ -697,23 +965,22 @@ private fun TransferCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            val detail = buildString {
-                append("${formatBytes(item.bytesTransferred)} / ${formatBytes(item.totalBytes)}")
+            val footerText = item.errorMessage ?: buildString {
                 if (item.isFolder) {
-                    append(" • ${item.filesTransferred}/${item.totalFiles} files")
+                    append("${item.filesTransferred}/${item.totalFiles} files • ")
                 }
-                append(" • ${item.peerName}")
+                append("${formatBytes(item.bytesTransferred)} / ${formatBytes(item.totalBytes)}")
             }
             Text(
-                text = item.errorMessage ?: detail,
-                color = if (item.status == "failed") Rose else Color(0xFF94A3B8),
+                text = footerText,
+                color = if (item.status == "failed" || item.status == "rejected") Rose else Color(0xFF94A3B8),
                 fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
 
-            if (item.direction == "receive" && item.status == "completed" && item.savedUri != null) {
+            if (isRecv && item.status == "completed" && item.savedUri != null) {
                 Spacer(Modifier.width(8.dp))
                 if (isApk) {
                     Button(
@@ -745,8 +1012,7 @@ private fun TransferCard(
 
 @Composable
 private fun InstalledAppsSheet(
-    onSendApps: (List<InstalledAppInfo>) -> Unit,
-    onClose: () -> Unit
+    onSendApps: (List<InstalledAppInfo>) -> Unit
 ) {
     val context = LocalContext.current
     var loading by remember { mutableStateOf(true) }
@@ -826,6 +1092,7 @@ private fun InstalledAppsSheet(
             placeholder = { Text("Search installed apps...", fontSize = 13.sp) },
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = Color.Gray) },
             singleLine = true,
+            shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth(),
             colors = OutlinedTextFieldDefaults.colors(
                 focusedBorderColor = Violet,

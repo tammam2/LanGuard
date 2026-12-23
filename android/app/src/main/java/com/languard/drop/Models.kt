@@ -11,6 +11,16 @@ data class PeerDevice(
     val lastSeenMs: Long = System.currentTimeMillis()
 )
 
+data class PendingIncomingTransfer(
+    val transferId: String,
+    val filename: String,
+    val isFolder: Boolean,
+    val totalBytes: Long,
+    val fileCount: Long,
+    val senderName: String,
+    val senderIp: String
+)
+
 data class TransferItem(
     val transferId: String,
     val filename: String,
@@ -22,7 +32,7 @@ data class TransferItem(
     val direction: String, // "send" | "receive"
     val bytesTransferred: Long = 0,
     val totalBytes: Long = 0,
-    val status: String = "transferring", // "connecting" | "transferring" | "completed" | "failed"
+    val status: String = "transferring", // "connecting" | "waiting_approval" | "transferring" | "completed" | "rejected" | "failed"
     val savedUri: Uri? = null,
     val errorMessage: String? = null
 )

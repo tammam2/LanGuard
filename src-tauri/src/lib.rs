@@ -39,13 +39,9 @@ pub fn run() {
             let st = app.state::<AppState>().inner().clone();
 
             tauri::async_runtime::spawn(async move {
-                // 1. Crash recovery: restore any leftover adapter metric/profile snapshot & temp rules
                 let _ = lan_fixer::restore_network_snapshot().await;
-
-                // 2. Detect physical LAN adapter (bypassing Radmin/ProtonVPN/WSL)
                 let _ = lan_fixer::refresh_adapters_in_state(&st).await;
 
-                // 3. Start all background LAN & monitoring engines inside Tokio reactor
                 lan_discovery::spawn_discovery_and_ping(st.clone());
                 smart_auth::spawn_smart_auth_and_traffic_monitor(st.clone(), handle.clone());
                 lan_fixer::spawn_ssid_failsafe_watcher(st.clone(), handle.clone());
@@ -72,6 +68,7 @@ pub fn run() {
             commands::pick_file,
             commands::pick_folder,
             commands::send_file,
+            commands::respond_incoming_transfer,
             commands::get_transfers,
             commands::open_drops_folder,
             commands::get_profiles,

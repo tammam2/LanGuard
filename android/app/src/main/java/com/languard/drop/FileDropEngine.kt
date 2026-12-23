@@ -9,6 +9,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -31,6 +33,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -47,6 +50,12 @@ class FileDropEngine(
 
     private val _transfers = MutableStateFlow<List<TransferItem>>(emptyList())
     val transfers: StateFlow<List<TransferItem>> = _transfers.asStateFlow()
+
+    private val _pendingIncoming = MutableStateFlow<List<PendingIncomingTransfer>>(emptyList())
+    val pendingIncoming: StateFlow<List<PendingIncomingTransfer>> = _pendingIncoming.asStateFlow()
+
+    private val approvalChannels = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val autoAcceptUntilMs = ConcurrentHashMap<String, Long>()
 
     private var serverSocket: ServerSocket? = null
     private var serverJob: Job? = null
@@ -78,6 +87,15 @@ class FileDropEngine(
         serverSocket = null
     }
 
+    fun respondToIncoming(transferId: String, accept: Boolean, trustSender5Min: Boolean = false) {
+        val pending = _pendingIncoming.value.find { it.transferId == transferId }
+        if (accept && trustSender5Min && pending != null) {
+            autoAcceptUntilMs[pending.senderIp] = System.currentTimeMillis() + 5 * 60 * 1000L
+        }
+        approvalChannels.remove(transferId)?.complete(accept)
+        _pendingIncoming.value = _pendingIncoming.value.filterNot { it.transferId == transferId }
+    }
+
     private fun upsertTransfer(item: TransferItem) {
         val current = _transfers.value.toMutableList()
         val idx = current.indexOfFirst { it.transferId == item.transferId }
@@ -85,8 +103,8 @@ class FileDropEngine(
             current[idx] = item
         } else {
             current.add(0, item)
-            if (current.size > 40) {
-                current.subList(40, current.size).clear()
+            if (current.size > 60) {
+                current.subList(60, current.size).clear()
             }
         }
         _transfers.value = current
@@ -106,16 +124,23 @@ class FileDropEngine(
         }
     }
 
+    /**
+     * Preserves Arabic and all Unicode characters!
+     * Only removes filesystem-illegal characters (slashes, quotes, wildcards, control chars).
+     */
     private fun sanitizeName(raw: String, fallback: String = "received_file"): String {
         val leaf = raw.replace('\\', '/').substringAfterLast('/').trim()
-        val clean = leaf.replace(Regex("[^a-zA-Z0-9._\\- ()\\[\\]+]"), "_")
+        val clean = leaf
+            .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_")
+            .trim()
+            .trimEnd('.')
         return if (clean.isBlank() || clean == "." || clean == "..") fallback else clean
     }
 
     private fun sanitizeRelPath(raw: String): List<String> {
         return raw.replace('\\', '/')
             .split('/')
-            .map { it.trim() }
+            .map { sanitizeName(it, "") }
             .filter { it.isNotEmpty() && it != "." && it != ".." }
     }
 
@@ -157,13 +182,15 @@ class FileDropEngine(
         }
     }
 
-    private fun handleIncomingConnection(socket: Socket) {
+    private suspend fun handleIncomingConnection(socket: Socket) {
         val peerIp = socket.inetAddress.hostAddress ?: "Unknown"
         var transferId = UUID.randomUUID().toString()
         var progress: TransferItem? = null
         try {
             socket.tcpNoDelay = true
             val input = BufferedInputStream(socket.getInputStream(), CHUNK_SIZE)
+            val output = socket.getOutputStream()
+
             val headerLine = readLineUtf8(input) ?: return
             val header = JSONObject(headerLine)
 
@@ -173,7 +200,58 @@ class FileDropEngine(
             val totalSize = header.optLong("size", 0L)
             val fileCount = header.optLong("file_count", 1L).coerceAtLeast(1L)
             val senderName = header.optString("sender_name", peerIp)
+            val requireAck = header.optBoolean("require_ack", false)
             val isFolder = kind == "folder"
+
+            val now = System.currentTimeMillis()
+            val autoAccepted = (autoAcceptUntilMs[peerIp] ?: 0L) > now
+
+            val accepted = if (autoAccepted) {
+                true
+            } else {
+                val deferred = CompletableDeferred<Boolean>()
+                approvalChannels[transferId] = deferred
+                val req = PendingIncomingTransfer(
+                    transferId = transferId,
+                    filename = filename,
+                    isFolder = isFolder,
+                    totalBytes = totalSize,
+                    fileCount = fileCount,
+                    senderName = senderName,
+                    senderIp = peerIp
+                )
+                _pendingIncoming.value = _pendingIncoming.value + req
+
+                val decision = withTimeoutOrNull(60_000L) { deferred.await() } ?: false
+                approvalChannels.remove(transferId)
+                _pendingIncoming.value = _pendingIncoming.value.filterNot { it.transferId == transferId }
+                decision
+            }
+
+            if (requireAck) {
+                val ackJson = JSONObject().apply { put("accepted", accepted) }.toString() + "\n"
+                output.write(ackJson.toByteArray(Charsets.UTF_8))
+                output.flush()
+            }
+
+            if (!accepted) {
+                upsertTransfer(
+                    TransferItem(
+                        transferId = transferId,
+                        filename = filename,
+                        isFolder = isFolder,
+                        filesTransferred = 0,
+                        totalFiles = fileCount,
+                        peerName = senderName,
+                        peerIp = peerIp,
+                        direction = "receive",
+                        bytesTransferred = 0,
+                        totalBytes = totalSize,
+                        status = "rejected"
+                    )
+                )
+                return
+            }
 
             var item = TransferItem(
                 transferId = transferId,
@@ -206,9 +284,9 @@ class FileDropEngine(
                         out.write(buf, 0, n)
                         rem -= n
                         receivedTotal += n
-                        val now = System.currentTimeMillis()
-                        if (now - lastUiUpdate > 150) {
-                            lastUiUpdate = now
+                        val ts = System.currentTimeMillis()
+                        if (ts - lastUiUpdate > 150) {
+                            lastUiUpdate = ts
                             item = item.copy(bytesTransferred = receivedTotal)
                             progress = item
                             upsertTransfer(item)
@@ -245,9 +323,9 @@ class FileDropEngine(
                             out.write(buf, 0, n)
                             rem -= n
                             receivedTotal += n
-                            val now = System.currentTimeMillis()
-                            if (now - lastUiUpdate > 150) {
-                                lastUiUpdate = now
+                            val ts = System.currentTimeMillis()
+                            if (ts - lastUiUpdate > 150) {
+                                lastUiUpdate = ts
                                 item = item.copy(bytesTransferred = receivedTotal)
                                 progress = item
                                 upsertTransfer(item)
@@ -271,10 +349,32 @@ class FileDropEngine(
             }
         } catch (e: Exception) {
             progress?.let {
-                upsertTransfer(it.copy(status = "failed", errorMessage = e.message))
+                upsertTransfer(it.copy(status = "failed", errorMessage = friendlyError(e, peerIp)))
             }
         } finally {
             try { socket.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun friendlyError(e: Exception, peerIp: String): String {
+        val msg = e.message.orEmpty()
+        return when {
+            msg.contains("ECONNREFUSED", true) || msg.contains("failed to connect", true) ->
+                "Could not connect to $peerIp — open LanGuard on that device"
+            msg.contains("timed out", true) ->
+                "Timed out waiting for $peerIp"
+            else -> msg.ifBlank { "Transfer failed" }
+        }
+    }
+
+    private fun waitForReceiverAck(socket: Socket): Boolean {
+        socket.soTimeout = 65_000
+        val line = readLineUtf8(socket.getInputStream()) ?: return false
+        socket.soTimeout = 0
+        return try {
+            JSONObject(line).optBoolean("accepted", false)
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -350,9 +450,23 @@ class FileDropEngine(
                     put("size", totalSize)
                     put("file_count", 1)
                     put("sender_name", deviceNameProvider())
+                    put("require_ack", true)
                 }.toString() + "\n"
                 out.write(header.toByteArray(Charsets.UTF_8))
                 out.flush()
+
+                item = item.copy(status = "waiting_approval")
+                upsertTransfer(item)
+
+                if (!waitForReceiverAck(socket)) {
+                    upsertTransfer(
+                        item.copy(
+                            status = "rejected",
+                            errorMessage = "Rejected by $peerName"
+                        )
+                    )
+                    return@withContext
+                }
 
                 item = item.copy(status = "transferring")
                 upsertTransfer(item)
@@ -386,7 +500,7 @@ class FileDropEngine(
                 upsertTransfer(item)
             }
         } catch (e: Exception) {
-            upsertTransfer(item.copy(status = "failed", errorMessage = e.message))
+            upsertTransfer(item.copy(status = "failed", errorMessage = friendlyError(e, peerIp)))
         }
     }
 
@@ -444,9 +558,23 @@ class FileDropEngine(
                     put("size", totalBytes)
                     put("file_count", totalFiles)
                     put("sender_name", deviceNameProvider())
+                    put("require_ack", true)
                 }.toString() + "\n"
                 out.write(header.toByteArray(Charsets.UTF_8))
                 out.flush()
+
+                item = item.copy(status = "waiting_approval")
+                upsertTransfer(item)
+
+                if (!waitForReceiverAck(socket)) {
+                    upsertTransfer(
+                        item.copy(
+                            status = "rejected",
+                            errorMessage = "Rejected by $peerName"
+                        )
+                    )
+                    return@withContext
+                }
 
                 item = item.copy(status = "transferring")
                 upsertTransfer(item)
@@ -497,15 +625,10 @@ class FileDropEngine(
                 upsertTransfer(item)
             }
         } catch (e: Exception) {
-            upsertTransfer(item.copy(status = "failed", errorMessage = e.message))
+            upsertTransfer(item.copy(status = "failed", errorMessage = friendlyError(e, peerIp)))
         }
     }
 
-    /**
-     * Send an already-installed app directly like SHAREit:
-     * - Single-APK app: streams base.apk directly as <AppName>.apk
-     * - Split-APK app: packs base + splits into an uncompressed <AppName>.apks bundle
-     */
     suspend fun sendInstalledApp(peerIp: String, peerName: String, app: InstalledAppInfo) = withContext(Dispatchers.IO) {
         val safeBase = sanitizeName(app.label, app.packageName)
         var tempBundle: File? = null
@@ -570,9 +693,23 @@ class FileDropEngine(
                     put("size", totalSize)
                     put("file_count", 1)
                     put("sender_name", deviceNameProvider())
+                    put("require_ack", true)
                 }.toString() + "\n"
                 out.write(header.toByteArray(Charsets.UTF_8))
                 out.flush()
+
+                item = item.copy(status = "waiting_approval")
+                upsertTransfer(item)
+
+                if (!waitForReceiverAck(socket)) {
+                    upsertTransfer(
+                        item.copy(
+                            status = "rejected",
+                            errorMessage = "Rejected by $peerName"
+                        )
+                    )
+                    return@withContext
+                }
 
                 item = item.copy(status = "transferring")
                 upsertTransfer(item)
@@ -611,7 +748,7 @@ class FileDropEngine(
                     peerIp = peerIp,
                     direction = "send",
                     status = "failed",
-                    errorMessage = e.message
+                    errorMessage = friendlyError(e, peerIp)
                 )
             )
         } finally {

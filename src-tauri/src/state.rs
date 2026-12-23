@@ -2,7 +2,7 @@ use crate::models::*;
 use crate::wfp_engine::WfpEngine;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{oneshot, Mutex, RwLock};
 use uuid::Uuid;
 
 pub struct InnerState {
@@ -23,6 +23,7 @@ pub struct InnerState {
     pub hotspot: HotspotStatus,
     pub profiles: Vec<GameProfile>,
     pub transfers: Vec<FileTransferProgress>,
+    pub pending_incoming: Vec<PendingIncomingTransfer>,
     pub locked_ssid: Option<String>,
     pub active_games: Vec<ActiveGameServer>,
 }
@@ -32,6 +33,8 @@ pub struct AppState {
     pub inner: Arc<RwLock<InnerState>>,
     pub wfp: Arc<Mutex<WfpEngine>>,
     pub hotspot_child: Arc<Mutex<Option<tokio::process::Child>>>,
+    pub pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    pub auto_accept_ips: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 impl AppState {
@@ -66,6 +69,7 @@ impl AppState {
             hotspot: HotspotStatus::default(),
             profiles,
             transfers: Vec::new(),
+            pending_incoming: Vec::new(),
             locked_ssid: None,
             active_games: Vec::new(),
         };
@@ -74,6 +78,8 @@ impl AppState {
             inner: Arc::new(RwLock::new(inner)),
             wfp: Arc::new(Mutex::new(WfpEngine::new())),
             hotspot_child: Arc::new(Mutex::new(None)),
+            pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            auto_accept_ips: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -100,6 +106,7 @@ impl AppState {
             blocked_apps,
             traffic: s.traffic.clone(),
             hotspot: s.hotspot.clone(),
+            pending_incoming: s.pending_incoming.clone(),
         }
     }
 }

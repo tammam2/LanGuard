@@ -268,6 +268,38 @@ pub async fn send_file(
 }
 
 #[tauri::command]
+pub async fn respond_incoming_transfer(
+    state: State<'_, AppState>,
+    transfer_id: String,
+    accept: bool,
+    trust_sender: Option<bool>,
+) -> Result<AppSnapshot, String> {
+    if accept && trust_sender.unwrap_or(false) {
+        let sender_ip = {
+            let s = state.inner.read().await;
+            s.pending_incoming
+                .iter()
+                .find(|p| p.transfer_id == transfer_id)
+                .map(|p| p.sender_ip.clone())
+        };
+        if let Some(ip) = sender_ip {
+            let exp = Utc::now().timestamp() + 300; // 5 minutes auto-accept
+            state.auto_accept_ips.lock().await.insert(ip, exp);
+        }
+    }
+    if let Some(tx) = state.pending_approvals.lock().await.remove(&transfer_id) {
+        let _ = tx.send(accept);
+    }
+    state
+        .inner
+        .write()
+        .await
+        .pending_incoming
+        .retain(|p| p.transfer_id != transfer_id);
+    Ok(state.snapshot().await)
+}
+
+#[tauri::command]
 pub async fn get_transfers(state: State<'_, AppState>) -> Result<Vec<FileTransferProgress>, String> {
     Ok(state.inner.read().await.transfers.clone())
 }

@@ -43,6 +43,16 @@ export const api = {
     }),
   sendFile: (peerIp: string, peerName: string, filePath: string) =>
     invoke<FileTransferProgress>("send_file", { peerIp, peerName, filePath }),
+  respondIncomingTransfer: (
+    transferId: string,
+    accept: boolean,
+    trustSender = false
+  ) =>
+    invoke<AppSnapshot>("respond_incoming_transfer", {
+      transferId,
+      accept,
+      trustSender,
+    }),
   getTransfers: () => invoke<FileTransferProgress[]>("get_transfers"),
   openDropsFolder: () => invoke<string>("open_drops_folder"),
   getProfiles: () => invoke<GameProfile[]>("get_profiles"),

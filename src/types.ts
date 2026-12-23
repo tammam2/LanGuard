@@ -97,6 +97,16 @@ export interface FileTransferProgress {
   saved_path?: string | null;
 }
 
+export interface PendingIncomingTransfer {
+  transfer_id: string;
+  filename: string;
+  is_folder: boolean;
+  total_bytes: number;
+  file_count: number;
+  sender_name: string;
+  sender_ip: string;
+}
+
 export interface HotspotStatus {
   active: boolean;
   ssid: string;
@@ -121,4 +131,5 @@ export interface AppSnapshot {
   blocked_apps: BlockedAppEvent[];
   traffic: TrafficStats;
   hotspot: HotspotStatus;
+  pending_incoming: PendingIncomingTransfer[];
 }

@@ -117,6 +117,17 @@ pub struct FileTransferProgress {
     pub saved_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingIncomingTransfer {
+    pub transfer_id: String,
+    pub filename: String,
+    pub is_folder: bool,
+    pub total_bytes: u64,
+    pub file_count: u64,
+    pub sender_name: String,
+    pub sender_ip: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct HotspotStatus {
     pub active: bool,
@@ -143,4 +154,5 @@ pub struct AppSnapshot {
     pub blocked_apps: Vec<BlockedAppEvent>,
     pub traffic: TrafficStats,
     pub hotspot: HotspotStatus,
+    pub pending_incoming: Vec<PendingIncomingTransfer>,
 }
