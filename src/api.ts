@@ -28,10 +28,19 @@ export const api = {
   fixLanIssues: () => invoke<string>("fix_lan_issues"),
   toggleBroadcastRelay: (enabled: boolean) =>
     invoke<AppSnapshot>("toggle_broadcast_relay", { enabled }),
-  startHotspot: (ssid: string, password: string) =>
-    invoke<HotspotStatus>("start_hotspot", { ssid, password }),
+  startHotspot: (ssid: string, password: string, mode: string, band: string) =>
+    invoke<HotspotStatus>("start_hotspot", { ssid, password, mode, band }),
   stopHotspot: () => invoke<HotspotStatus>("stop_hotspot"),
   openPingCmd: (ip: string) => invoke<void>("open_ping_cmd", { ip }),
+  pickFile: (title?: string, exeOnly?: boolean) =>
+    invoke<string | null>("pick_file", {
+      title: title ?? null,
+      exeOnly: exeOnly ?? false,
+    }),
+  pickFolder: (title?: string) =>
+    invoke<string | null>("pick_folder", {
+      title: title ?? null,
+    }),
   sendFile: (peerIp: string, peerName: string, filePath: string) =>
     invoke<FileTransferProgress>("send_file", { peerIp, peerName, filePath }),
   getTransfers: () => invoke<FileTransferProgress[]>("get_transfers"),

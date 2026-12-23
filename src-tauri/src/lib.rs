@@ -69,6 +69,8 @@ pub fn run() {
             commands::start_hotspot,
             commands::stop_hotspot,
             commands::open_ping_cmd,
+            commands::pick_file,
+            commands::pick_folder,
             commands::send_file,
             commands::get_transfers,
             commands::open_drops_folder,

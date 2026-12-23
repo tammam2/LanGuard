@@ -1,4 +1,4 @@
-use crate::file_drop::{drops_directory, send_file_to_peer};
+use crate::file_drop::{drops_directory, send_path_to_peer};
 use crate::lan_discovery::{refresh_lobby_now, send_discovery_beacon_once};
 use crate::lan_fixer::{
     apply_local_policy, apply_local_policy_now, auto_fix_lan_issues, get_current_ssid,
@@ -181,8 +181,10 @@ pub async fn start_hotspot(
     state: State<'_, AppState>,
     ssid: String,
     password: String,
+    mode: String,
+    band: String,
 ) -> Result<HotspotStatus, String> {
-    start_offline_hotspot(&state, ssid, password)
+    start_offline_hotspot(&state, ssid, password, mode, band)
         .await
         .map_err(|e| e.to_string())
 }
@@ -219,6 +221,40 @@ pub async fn open_ping_cmd(state: State<'_, AppState>, ip: String) -> Result<(),
 }
 
 #[tauri::command]
+pub async fn pick_file(
+    title: Option<String>,
+    exe_only: Option<bool>,
+) -> Result<Option<String>, String> {
+    let dlg_title = title.unwrap_or_else(|| "Select File to Send".to_string());
+    let filter_exe = exe_only.unwrap_or(false);
+    let picked = tokio::task::spawn_blocking(move || {
+        let mut dlg = rfd::FileDialog::new().set_title(&dlg_title);
+        if filter_exe {
+            dlg = dlg.add_filter("Windows Executable", &["exe"]);
+        }
+        dlg.pick_file()
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(picked)
+}
+
+#[tauri::command]
+pub async fn pick_folder(title: Option<String>) -> Result<Option<String>, String> {
+    let dlg_title = title.unwrap_or_else(|| "Select Folder (Game / Mod Pack) to Send".to_string());
+    let picked = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title(&dlg_title)
+            .pick_folder()
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(picked)
+}
+
+#[tauri::command]
 pub async fn send_file(
     state: State<'_, AppState>,
     app: AppHandle,
@@ -226,7 +262,7 @@ pub async fn send_file(
     peer_name: String,
     file_path: String,
 ) -> Result<FileTransferProgress, String> {
-    send_file_to_peer(state.inner().clone(), app, peer_ip, peer_name, file_path)
+    send_path_to_peer(state.inner().clone(), app, peer_ip, peer_name, file_path)
         .await
         .map_err(|e| e.to_string())
 }

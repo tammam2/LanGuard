@@ -105,6 +105,9 @@ pub struct TrafficStats {
 pub struct FileTransferProgress {
     pub transfer_id: String,
     pub filename: String,
+    pub is_folder: bool,
+    pub files_transferred: u64,
+    pub total_files: u64,
     pub peer_name: String,
     pub peer_ip: String,
     pub direction: String,
@@ -117,6 +120,8 @@ pub struct FileTransferProgress {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct HotspotStatus {
     pub active: bool,
+    pub mode: String,
+    pub band: String,
     pub ssid: String,
     pub password: String,
     pub message: String,

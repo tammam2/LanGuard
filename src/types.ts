@@ -85,6 +85,9 @@ export interface TrafficStats {
 export interface FileTransferProgress {
   transfer_id: string;
   filename: string;
+  is_folder: boolean;
+  files_transferred: number;
+  total_files: number;
   peer_name: string;
   peer_ip: string;
   direction: string;
@@ -98,6 +101,8 @@ export interface HotspotStatus {
   active: boolean;
   ssid: string;
   password: string;
+  mode: string;
+  band: string;
   message: string;
 }
 

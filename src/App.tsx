@@ -4,6 +4,8 @@ import {
   Activity,
   CheckCircle2,
   Copy,
+  File,
+  Folder,
   FolderOpen,
   Gamepad2,
   HardDriveUpload,
@@ -56,6 +58,7 @@ export default function App() {
   const [profiles, setProfiles] = useState<GameProfile[]>([]);
   const [transfers, setTransfers] = useState<FileTransferProgress[]>([]);
   const [refreshing, setRefreshing] = useState(false);
+  const [sendingDrop, setSendingDrop] = useState(false);
   const [toast, setToast] = useState<{ kind: "info" | "warn" | "ok"; text: string } | null>(null);
   const [smartAuthPrompt, setSmartAuthPrompt] = useState<BlockedAppEvent | null>(null);
 
@@ -71,9 +74,14 @@ export default function App() {
 
   const [hotspotSsid, setHotspotSsid] = useState("LanGuard-Direct");
   const [hotspotPass, setHotspotPass] = useState("LanGuard1234");
+  const [hotspotMode, setHotspotMode] = useState<"windows_hotspot" | "offline_direct">(
+    "windows_hotspot"
+  );
+  const [hotspotBand, setHotspotBand] = useState<"auto" | "2.4ghz" | "5ghz">("auto");
 
   const [dropPeerIp, setDropPeerIp] = useState("");
   const [dropFilePath, setDropFilePath] = useState("");
+  const [dropIsFolder, setDropIsFolder] = useState(false);
 
   const notify = (text: string, kind: "info" | "warn" | "ok" = "info") => {
     setToast({ kind, text });
@@ -104,7 +112,10 @@ export default function App() {
       setSnap(updated);
       const h = await api.runHealthCheck().catch(() => null);
       if (h) setHealth(h);
-      notify(`Refreshed LAN (${updated.peers.length} peer${updated.peers.length === 1 ? "" : "s"} found)`, "ok");
+      notify(
+        `Refreshed LAN (${updated.peers.length} peer${updated.peers.length === 1 ? "" : "s"} found)`,
+        "ok"
+      );
     } catch (e) {
       notify(String(e), "warn");
     } finally {
@@ -215,6 +226,30 @@ export default function App() {
       api.runHealthCheck().then(setHealth).catch(() => {});
     } catch (err) {
       notify(String(err), "warn");
+    }
+  };
+
+  const handlePickDropFile = async () => {
+    try {
+      const p = await api.pickFile("Choose File to Send Over LAN", false);
+      if (p) {
+        setDropFilePath(p);
+        setDropIsFolder(false);
+      }
+    } catch (e) {
+      notify(String(e), "warn");
+    }
+  };
+
+  const handlePickDropFolder = async () => {
+    try {
+      const p = await api.pickFolder("Choose Game or Mod Folder to Send Over LAN");
+      if (p) {
+        setDropFilePath(p);
+        setDropIsFolder(true);
+      }
+    } catch (e) {
+      notify(String(e), "warn");
     }
   };
 
@@ -333,7 +368,7 @@ export default function App() {
             { id: "lobby" as TabId, label: "Lobby & Peers", icon: Network, badge: snap?.peers.length ?? 0 },
             { id: "games" as TabId, label: "Smart Auth & Games", icon: Gamepad2, badge: snap?.blocked_apps.length ?? 0 },
             { id: "fixer" as TabId, label: "LAN Fixer & Hotspot", icon: Wrench, badge: health?.warnings.length ?? 0 },
-            { id: "files" as TabId, label: "File & Mod Drop", icon: HardDriveUpload, badge: transfers.length },
+            { id: "files" as TabId, label: "File & Game Drop", icon: HardDriveUpload, badge: transfers.length },
           ].map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -385,7 +420,7 @@ export default function App() {
                 <div>
                   <h2 className="text-lg font-bold text-white">LAN Peers &amp; Active Game Servers</h2>
                   <p className="text-xs text-slate-400">
-                    Right-click any PC to copy IPv4, Ping in CMD (bypassing Radmin/VPN), or send mods over LAN.
+                    Right-click any PC to copy IPv4, Ping in CMD (bypassing Radmin/VPN), or send files/game folders over LAN.
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -515,7 +550,7 @@ export default function App() {
                                   setDropPeerIp(peer.ip);
                                   setTab("files");
                                 }}
-                                title="Send File / Mod"
+                                title="Send File / Game Folder"
                                 className="p-1.5 rounded bg-surface-800 hover:bg-surface-700 text-slate-300"
                               >
                                 <Send className="w-3.5 h-3.5" />
@@ -550,6 +585,15 @@ export default function App() {
                     placeholder="Full path to game .exe (e.g. C:\Games\Minecraft\javaw.exe)"
                     className="flex-1 px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-white"
                   />
+                  <button
+                    onClick={async () => {
+                      const p = await api.pickFile("Choose Game Executable (.exe)", true);
+                      if (p) setUnblockExeInput(p);
+                    }}
+                    className="px-3 py-2 rounded-lg bg-surface-800 hover:bg-surface-700 border border-surface-600 text-xs text-slate-200 flex items-center gap-1.5"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-amber-400" /> Browse
+                  </button>
                   <button
                     onClick={() => handleUnblockExe(unblockExeInput)}
                     className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold"
@@ -632,12 +676,24 @@ export default function App() {
                     placeholder="Game Name"
                     className="col-span-3 px-2.5 py-1.5 rounded bg-surface-950 border border-surface-700 text-xs"
                   />
-                  <input
-                    value={newProfExe}
-                    onChange={(e) => setNewProfExe(e.target.value)}
-                    placeholder="C:\Path\To\Game.exe"
-                    className="col-span-5 px-2.5 py-1.5 rounded bg-surface-950 border border-surface-700 text-xs"
-                  />
+                  <div className="col-span-5 flex gap-1">
+                    <input
+                      value={newProfExe}
+                      onChange={(e) => setNewProfExe(e.target.value)}
+                      placeholder="C:\Path\To\Game.exe"
+                      className="flex-1 px-2.5 py-1.5 rounded bg-surface-950 border border-surface-700 text-xs"
+                    />
+                    <button
+                      onClick={async () => {
+                        const p = await api.pickFile("Choose Game Executable (.exe)", true);
+                        if (p) setNewProfExe(p);
+                      }}
+                      title="Browse for .exe"
+                      className="px-2 py-1.5 rounded bg-surface-800 hover:bg-surface-700 border border-surface-600 text-xs text-slate-300"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                   <input
                     value={newProfPorts}
                     onChange={(e) => setNewProfPorts(e.target.value)}
@@ -713,7 +769,7 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB 3: LAN FIXER & OFFLINE PC HOTSPOT */}
+          {/* TAB 3: LAN FIXER & PC HOTSPOT */}
           {tab === "fixer" && (
             <div className="space-y-5">
               <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 space-y-4">
@@ -821,22 +877,64 @@ export default function App() {
               <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 space-y-3">
                 <div>
                   <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                    <Wifi className="w-4 h-4 text-sky-400" /> Offline PC Hotspot Mode (Zero Internet Needed)
+                    <Wifi className="w-4 h-4 text-sky-400" /> Laptop PC Hotspot (2.4 GHz / 5 GHz &amp; Offline Direct)
                   </h3>
                   <p className="text-xs text-slate-400">
-                    Uses Windows Wi-Fi Direct Legacy AP to create a real WPA2 hotspot directly from your laptop without needing an internet connection.
+                    Use <strong>Windows Mobile Hotspot</strong> for standard WPA2 passwords (no WPS PIN prompt on other laptops) and 2.4/5 GHz band choice. Use <strong>Offline Wi-Fi Direct</strong> when your laptop has zero internet connection.
                   </p>
                 </div>
+
+                {/* Mode & Band selectors */}
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-slate-400 font-medium">Hotspot Mode</label>
+                    <select
+                      value={hotspotMode}
+                      onChange={(e) =>
+                        setHotspotMode(e.target.value as "windows_hotspot" | "offline_direct")
+                      }
+                      disabled={snap?.hotspot.active}
+                      className="w-full px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-white"
+                    >
+                      <option value="windows_hotspot">
+                        Windows Mobile Hotspot (2.4 / 5 GHz, No WPS PIN)
+                      </option>
+                      <option value="offline_direct">
+                        Offline Wi-Fi Direct AP (Zero Internet Needed)
+                      </option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-slate-400 font-medium">
+                      Wi-Fi Frequency Band
+                    </label>
+                    <select
+                      value={hotspotBand}
+                      onChange={(e) =>
+                        setHotspotBand(e.target.value as "auto" | "2.4ghz" | "5ghz")
+                      }
+                      disabled={snap?.hotspot.active || hotspotMode === "offline_direct"}
+                      className="w-full px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-white disabled:opacity-50"
+                    >
+                      <option value="auto">Auto (Let Wi-Fi card choose)</option>
+                      <option value="2.4ghz">2.4 GHz (Best compatibility &amp; range)</option>
+                      <option value="5ghz">5 GHz (Fastest LAN &amp; game transfers)</option>
+                    </select>
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-3 gap-3">
                   <input
                     value={hotspotSsid}
                     onChange={(e) => setHotspotSsid(e.target.value)}
+                    disabled={snap?.hotspot.active}
                     placeholder="Hotspot SSID"
                     className="px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-white"
                   />
                   <input
                     value={hotspotPass}
                     onChange={(e) => setHotspotPass(e.target.value)}
+                    disabled={snap?.hotspot.active}
                     placeholder="WPA2 Password (8+ chars)"
                     className="px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-white"
                   />
@@ -845,17 +943,22 @@ export default function App() {
                       onClick={async () => {
                         await api.stopHotspot();
                         refreshAll();
-                        notify("Offline PC Hotspot stopped.", "info");
+                        notify("PC Hotspot stopped.", "info");
                       }}
                       className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold"
                     >
-                      Stop Offline Hotspot
+                      Stop Hotspot
                     </button>
                   ) : (
                     <button
                       onClick={async () => {
                         try {
-                          const st = await api.startHotspot(hotspotSsid, hotspotPass);
+                          const st = await api.startHotspot(
+                            hotspotSsid,
+                            hotspotPass,
+                            hotspotMode,
+                            hotspotBand
+                          );
                           refreshAll();
                           notify(st.message, "ok");
                         } catch (e) {
@@ -864,29 +967,42 @@ export default function App() {
                       }}
                       className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold"
                     >
-                      Start Offline Hotspot
+                      Start Hotspot
                     </button>
                   )}
                 </div>
+
+                {hotspotMode === "offline_direct" && (
+                  <div className="px-3 py-2 rounded-lg bg-sky-950/60 border border-sky-500/30 text-sky-200 text-[11px]">
+                    <strong>Laptop tip:</strong> Offline Wi-Fi Direct now suppresses WPS discovery, and if another Windows laptop still shows a PIN box, click <strong>&quot;Connect using a security key instead&quot;</strong> right under the PIN box and type the WPA2 password.
+                  </div>
+                )}
+
                 {snap?.hotspot.active && (
-                  <div className="px-3 py-2 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs flex items-center gap-2">
-                    <CheckCircle2 className="w-4 h-4" /> Broadcasting Wi-Fi:{" "}
-                    <strong>{snap.hotspot.ssid}</strong> • Password:{" "}
-                    <code className="text-white">{snap.hotspot.password}</code>
+                  <div className="px-3 py-2 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" /> Broadcasting:{" "}
+                      <strong>{snap.hotspot.ssid}</strong> • Password:{" "}
+                      <code className="text-white">{snap.hotspot.password}</code>
+                    </span>
+                    <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-emerald-950/80 border border-emerald-500/30">
+                      {snap.hotspot.mode === "windows_hotspot" ? "Windows Hotspot" : "Offline Direct"} •{" "}
+                      {snap.hotspot.band.toUpperCase()}
+                    </span>
                   </div>
                 )}
               </div>
             </div>
           )}
 
-          {/* TAB 4: LAN FILE & MOD DROP */}
+          {/* TAB 4: LAN FILE & GAME FOLDER DROP */}
           {tab === "files" && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <div>
-                  <h2 className="text-lg font-bold text-white">LAN File &amp; Mod Drop</h2>
+                  <h2 className="text-lg font-bold text-white">LAN File &amp; Game Folder Drop</h2>
                   <p className="text-xs text-slate-400">
-                    Transfer mods, maps, and patches directly over Wi-Fi at full local speed — 0 B mobile data used.
+                    Pick a single file or an entire game folder (no zipping needed!) and stream it directly over Wi-Fi/LAN at full speed — 0 B mobile data used.
                   </p>
                 </div>
                 <button
@@ -898,35 +1014,76 @@ export default function App() {
               </div>
 
               <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 space-y-3">
+                {/* Row 1: Target peer selector + IP input */}
                 <div className="grid grid-cols-12 gap-2">
+                  <select
+                    value={snap?.peers.some((p) => p.ip === dropPeerIp) ? dropPeerIp : ""}
+                    onChange={(e) => {
+                      if (e.target.value) setDropPeerIp(e.target.value);
+                    }}
+                    className="col-span-5 px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-slate-200"
+                  >
+                    <option value="">Select discovered LAN peer...</option>
+                    {snap?.peers.map((p) => (
+                      <option key={p.peer_id} value={p.ip}>
+                        {p.username} ({p.ip})
+                      </option>
+                    ))}
+                  </select>
                   <input
                     value={dropPeerIp}
                     onChange={(e) => setDropPeerIp(e.target.value)}
-                    placeholder="Target Peer IP (e.g. 192.168.43.12)"
-                    className="col-span-4 px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-white font-mono"
+                    placeholder="Or type Target Peer IP (e.g. 192.168.137.42)"
+                    className="col-span-7 px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-white font-mono"
                   />
+                </div>
+
+                {/* Row 2: Native Windows File / Folder Picker + Path + Send */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    onClick={handlePickDropFile}
+                    className="px-3 py-2 rounded-lg bg-surface-800 hover:bg-surface-700 border border-surface-600 text-xs text-slate-200 font-semibold flex items-center gap-1.5"
+                  >
+                    <File className="w-3.5 h-3.5 text-sky-400" /> Pick File
+                  </button>
+                  <button
+                    onClick={handlePickDropFolder}
+                    className="px-3 py-2 rounded-lg bg-surface-800 hover:bg-surface-700 border border-surface-600 text-xs text-slate-200 font-semibold flex items-center gap-1.5"
+                  >
+                    <Folder className="w-3.5 h-3.5 text-amber-400" /> Pick Folder (Game)
+                  </button>
                   <input
                     value={dropFilePath}
                     onChange={(e) => setDropFilePath(e.target.value)}
-                    placeholder="Full file path on this PC (e.g. C:\Mods\pack.zip)"
-                    className="col-span-6 px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-white"
+                    placeholder="Selected file or game folder path..."
+                    className="flex-1 min-w-[220px] px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-white"
                   />
                   <button
+                    disabled={sendingDrop || !dropPeerIp || !dropFilePath}
                     onClick={async () => {
                       if (!dropPeerIp || !dropFilePath) return;
+                      setSendingDrop(true);
                       try {
                         const peerName =
                           snap?.peers.find((p) => p.ip === dropPeerIp)?.username || dropPeerIp;
                         await api.sendFile(dropPeerIp, peerName, dropFilePath);
-                        notify("File transfer finished!", "ok");
+                        notify(
+                          dropIsFolder
+                            ? "Folder transfer finished!"
+                            : "File transfer finished!",
+                          "ok"
+                        );
                         api.getTransfers().then(setTransfers);
                       } catch (e) {
                         notify(String(e), "warn");
+                      } finally {
+                        setSendingDrop(false);
                       }
                     }}
-                    className="col-span-2 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center justify-center gap-1"
+                    className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
                   >
-                    <Send className="w-3.5 h-3.5" /> Send Over LAN
+                    <Send className="w-3.5 h-3.5" />
+                    {sendingDrop ? "Sending..." : "Send Over LAN"}
                   </button>
                 </div>
               </div>
@@ -942,9 +1099,14 @@ export default function App() {
                       key={t.transfer_id}
                       className="p-3 rounded-lg bg-surface-900 border border-surface-700 space-y-1.5 text-xs"
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold text-white">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-white flex items-center gap-2">
                           {t.direction === "send" ? "↑ Sending" : "↓ Receiving"} {t.filename}
+                          {t.is_folder && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-mono">
+                              FOLDER • {t.files_transferred}/{t.total_files} files
+                            </span>
+                          )}
                         </span>
                         <span className="text-slate-400 font-mono">
                           {formatBytes(t.bytes_transferred)} / {formatBytes(t.total_bytes)} ({pct}%)
@@ -993,7 +1155,7 @@ export default function App() {
         </div>
         <div className="flex items-center gap-3 text-slate-400">
           <span className="text-emerald-400">● Dead-Man&apos;s Switch: Armed (Dynamic WFP + SSID Guard)</span>
-          <span>v1.1.0</span>
+          <span>v1.2.0</span>
         </div>
       </footer>
 
@@ -1025,7 +1187,7 @@ export default function App() {
             }}
             className="w-full px-3 py-2 text-left hover:bg-surface-700 flex items-center gap-2"
           >
-            <Send className="w-3.5 h-3.5 text-indigo-400" /> Send File / Mod
+            <Send className="w-3.5 h-3.5 text-indigo-400" /> Send File / Game Folder
           </button>
         </div>
       )}
