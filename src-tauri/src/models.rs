@@ -21,6 +21,15 @@ impl Default for InternetPolicy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub device_name: String,
+    pub receive_folder: Option<String>,
+    pub receive_policy: String,   // "always_ask" | "auto_trusted" | "auto_all"
+    pub duplicate_policy: String, // "auto_rename" | "overwrite"
+    pub auto_sort_subfolders: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveGameServer {
     pub game_name: String,
     pub ip: String,
@@ -106,6 +115,8 @@ pub struct FileTransferProgress {
     pub transfer_id: String,
     pub filename: String,
     pub is_folder: bool,
+    pub is_text: bool,
+    pub text_content: Option<String>,
     pub files_transferred: u64,
     pub total_files: u64,
     pub peer_name: String,
@@ -113,6 +124,8 @@ pub struct FileTransferProgress {
     pub direction: String,
     pub bytes_transferred: u64,
     pub total_bytes: u64,
+    pub speed_bps: u64,
+    pub eta_secs: Option<u64>,
     pub status: String,
     pub saved_path: Option<String>,
 }
@@ -155,4 +168,6 @@ pub struct AppSnapshot {
     pub traffic: TrafficStats,
     pub hotspot: HotspotStatus,
     pub pending_incoming: Vec<PendingIncomingTransfer>,
+    pub settings: AppSettings,
+    pub effective_drops_folder: String,
 }

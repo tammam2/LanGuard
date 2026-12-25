@@ -5,6 +5,7 @@ pub mod lan_fixer;
 pub mod models;
 pub mod offline_hotspot;
 pub mod profiles;
+pub mod settings;
 pub mod smart_auth;
 pub mod state;
 pub mod wfp_engine;
@@ -55,6 +56,8 @@ pub fn run() {
             commands::refresh_peers,
             commands::select_adapter,
             commands::set_username,
+            commands::update_settings,
+            commands::reset_receive_folder,
             commands::set_local_data_block,
             commands::trigger_local_auth_peek,
             commands::emergency_restore_internet,
@@ -68,6 +71,9 @@ pub fn run() {
             commands::pick_file,
             commands::pick_folder,
             commands::send_file,
+            commands::send_text,
+            commands::cancel_transfer,
+            commands::clear_transfer_history,
             commands::respond_incoming_transfer,
             commands::get_transfers,
             commands::open_drops_folder,

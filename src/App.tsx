@@ -3,18 +3,24 @@ import { listen } from "@tauri-apps/api/event";
 import {
   Activity,
   CheckCircle2,
+  Clipboard,
   Copy,
+  ExternalLink,
   File,
   Folder,
   FolderOpen,
   Gamepad2,
   HardDriveUpload,
+  Link2,
   Lock,
   Network,
   Plus,
   Radio,
   RefreshCw,
+  RotateCcw,
+  Save,
   Send,
+  Settings,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -24,10 +30,12 @@ import {
   Wifi,
   Wrench,
   X,
+  XCircle,
   Zap,
 } from "lucide-react";
 import { api } from "./api";
 import type {
+  AppSettings,
   AppSnapshot,
   BlockedAppEvent,
   FileTransferProgress,
@@ -37,7 +45,7 @@ import type {
   PendingIncomingTransfer,
 } from "./types";
 
-type TabId = "lobby" | "games" | "fixer" | "files";
+type TabId = "lobby" | "games" | "fixer" | "files" | "settings";
 type TransferFilter = "all" | "receive" | "send";
 
 function formatBytesPerSec(bps: number): string {
@@ -53,6 +61,22 @@ function formatBytes(b: number): string {
   return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+function formatEta(secs?: number | null): string {
+  if (secs == null || secs <= 0) return "";
+  if (secs < 60) return `${secs}s left`;
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  if (m < 60) return `${m}m ${s}s left`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m left`;
+}
+
+function isHttpUrl(text?: string | null): boolean {
+  if (!text) return false;
+  const trimmed = text.trim();
+  return /^https?:\/\/\S+$/i.test(trimmed);
+}
+
 export default function App() {
   const [tab, setTab] = useState<TabId>("lobby");
   const [transferFilter, setTransferFilter] = useState<TransferFilter>("all");
@@ -62,13 +86,14 @@ export default function App() {
   const [transfers, setTransfers] = useState<FileTransferProgress[]>([]);
   const [refreshing, setRefreshing] = useState(false);
   const [sendingDrop, setSendingDrop] = useState(false);
+  const [sendingText, setSendingText] = useState(false);
   const [toast, setToast] = useState<{ kind: "info" | "warn" | "ok"; text: string } | null>(null);
   const [smartAuthPrompt, setSmartAuthPrompt] = useState<BlockedAppEvent | null>(null);
 
   // Right-click context menu on peer row
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; peer: PeerInfo } | null>(null);
 
-  // Forms for Game Unblocker, Profiles, Hotspot, File Drop
+  // Forms for Game Unblocker, Profiles, Hotspot, File/Text Drop
   const [unblockExeInput, setUnblockExeInput] = useState("");
   const [newProfName, setNewProfName] = useState("");
   const [newProfExe, setNewProfExe] = useState("");
@@ -85,6 +110,18 @@ export default function App() {
   const [dropPeerIp, setDropPeerIp] = useState("");
   const [dropFilePath, setDropFilePath] = useState("");
   const [dropIsFolder, setDropIsFolder] = useState(false);
+  const [dropText, setDropText] = useState("");
+
+  // Settings form state
+  const [settingsDraft, setSettingsDraft] = useState<AppSettings>({
+    device_name: "",
+    receive_folder: null,
+    receive_policy: "always_ask",
+    duplicate_policy: "auto_rename",
+    auto_sort_subfolders: true,
+  });
+  const [settingsInitialized, setSettingsInitialized] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
 
   const notify = (text: string, kind: "info" | "warn" | "ok" = "info") => {
     setToast({ kind, text });
@@ -103,6 +140,10 @@ export default function App() {
       setSnap(s);
       setProfiles(p);
       setTransfers(t);
+      if (!settingsInitialized && s.settings) {
+        setSettingsDraft(s.settings);
+        setSettingsInitialized(true);
+      }
     } catch (e) {
       console.error(e);
     }
@@ -159,7 +200,7 @@ export default function App() {
 
   const copyText = (text: string, label: string) => {
     navigator.clipboard.writeText(text);
-    notify(`Copied ${label}: ${text}`, "ok");
+    notify(`Copied ${label}`, "ok");
   };
 
   const handleToggleDataBlock = async () => {
@@ -254,6 +295,91 @@ export default function App() {
         setDropFilePath(p);
         setDropIsFolder(true);
       }
+    } catch (e) {
+      notify(String(e), "warn");
+    }
+  };
+
+  const handleSendTextDrop = async () => {
+    const trimmed = dropText.trim();
+    if (!dropPeerIp || !trimmed) return;
+    setSendingText(true);
+    try {
+      const peerName = snap?.peers.find((p) => p.ip === dropPeerIp)?.username || dropPeerIp;
+      await api.sendText(dropPeerIp, peerName, trimmed);
+      setDropText("");
+      notify(`Sent text/link to ${peerName}`, "ok");
+      api.getTransfers().then(setTransfers);
+    } catch (e) {
+      notify(String(e), "warn");
+    } finally {
+      setSendingText(false);
+    }
+  };
+
+  const handlePasteClipboard = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) setDropText(text);
+    } catch {
+      notify("Clipboard is empty or inaccessible.", "warn");
+    }
+  };
+
+  const handleCancelTransfer = async (transferId: string) => {
+    try {
+      await api.cancelTransfer(transferId);
+      notify("Cancelling transfer...", "info");
+    } catch (e) {
+      notify(String(e), "warn");
+    }
+  };
+
+  const handleClearHistory = async () => {
+    try {
+      const remaining = await api.clearTransferHistory();
+      setTransfers(remaining);
+      notify("Cleared finished transfer history.", "ok");
+    } catch (e) {
+      notify(String(e), "warn");
+    }
+  };
+
+  const handleSaveSettings = async () => {
+    if (!settingsDraft.device_name.trim()) {
+      notify("Device name cannot be empty.", "warn");
+      return;
+    }
+    setSavingSettings(true);
+    try {
+      const updated = await api.updateSettings(settingsDraft);
+      setSnap(updated);
+      setSettingsDraft(updated.settings);
+      notify("Settings saved & applied across LAN.", "ok");
+    } catch (e) {
+      notify(String(e), "warn");
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handlePickReceiveFolder = async () => {
+    try {
+      const p = await api.pickFolder("Select Default Receive Folder");
+      if (p) {
+        setSettingsDraft((prev) => ({ ...prev, receive_folder: p }));
+      }
+    } catch (e) {
+      notify(String(e), "warn");
+    }
+  };
+
+  const handleResetReceiveFolder = async () => {
+    try {
+      const updated = await api.resetReceiveFolder();
+      setSnap(updated);
+      setSettingsDraft(updated.settings);
+      notify("Receive folder reset to Downloads/LanGuard Drops.", "ok");
     } catch (e) {
       notify(String(e), "warn");
     }
@@ -407,13 +533,19 @@ export default function App() {
             { id: "games" as TabId, label: "Smart Auth & Games", icon: Gamepad2, badge: snap?.blocked_apps.length ?? 0 },
             { id: "fixer" as TabId, label: "LAN Fixer & Hotspot", icon: Wrench, badge: health?.warnings.length ?? 0 },
             { id: "files" as TabId, label: "File & Game Drop", icon: HardDriveUpload, badge: transfers.length },
+            { id: "settings" as TabId, label: "Settings", icon: Settings, badge: 0 },
           ].map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
             return (
               <button
                 key={item.id}
-                onClick={() => setTab(item.id)}
+                onClick={() => {
+                  if (item.id === "settings" && snap?.settings) {
+                    setSettingsDraft(snap.settings);
+                  }
+                  setTab(item.id);
+                }}
                 className={`flex items-center justify-between px-3 py-2.5 rounded-lg text-xs font-medium transition ${
                   active
                     ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
@@ -1032,14 +1164,14 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB 4: LAN FILE & GAME FOLDER DROP */}
+          {/* TAB 4: LAN FILE, FOLDER & CLIPBOARD DROP */}
           {tab === "files" && (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <div>
-                  <h2 className="text-lg font-bold text-white">LAN File &amp; Game Folder Drop</h2>
+                  <h2 className="text-lg font-bold text-white">LAN File, Folder &amp; Clipboard Drop</h2>
                   <p className="text-xs text-slate-400">
-                    Pick a single file or an entire game folder (no zipping needed!) and stream directly to PCs or Android phones over LAN — 0 B internet used.
+                    Stream files, whole game folders, or instant text/links directly to PCs or Android phones over LAN — 0 B internet used.
                   </p>
                 </div>
                 <button
@@ -1074,6 +1206,7 @@ export default function App() {
                   />
                 </div>
 
+                {/* File / Folder Row */}
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     onClick={handlePickDropFile}
@@ -1121,29 +1254,70 @@ export default function App() {
                     {sendingDrop ? "Sending..." : "Send Over LAN"}
                   </button>
                 </div>
+
+                {/* Text / Link Clipboard Drop Row */}
+                <div className="pt-2 border-t border-surface-800 flex items-center gap-2">
+                  <button
+                    onClick={handlePasteClipboard}
+                    title="Paste from Clipboard"
+                    className="px-3 py-2 rounded-lg bg-surface-800 hover:bg-surface-700 border border-surface-600 text-xs text-slate-200 font-semibold flex items-center gap-1.5 shrink-0"
+                  >
+                    <Clipboard className="w-3.5 h-3.5 text-violet-400" /> Paste
+                  </button>
+                  <input
+                    value={dropText}
+                    onChange={(e) => setDropText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        handleSendTextDrop();
+                      }
+                    }}
+                    placeholder="Send a link, Wi-Fi password, or text note directly to PC / Phone..."
+                    className="flex-1 px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-white"
+                  />
+                  <button
+                    disabled={sendingText || !dropPeerIp || !dropText.trim()}
+                    onClick={handleSendTextDrop}
+                    className="px-4 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 shrink-0"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    {sendingText ? "Sending..." : "Send Text / Link"}
+                  </button>
+                </div>
               </div>
 
-              {/* SENT / RECEIVED / ALL TABS */}
-              <div className="flex items-center gap-2">
-                {(
-                  [
-                    { id: "all", label: `All (${transfers.length})` },
-                    { id: "receive", label: `Received (${receivedCount})` },
-                    { id: "send", label: `Sent (${sentCount})` },
-                  ] as const
-                ).map((t) => (
+              {/* SENT / RECEIVED / ALL TABS + CLEAR HISTORY */}
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  {(
+                    [
+                      { id: "all", label: `All (${transfers.length})` },
+                      { id: "receive", label: `Received (${receivedCount})` },
+                      { id: "send", label: `Sent (${sentCount})` },
+                    ] as const
+                  ).map((t) => (
+                    <button
+                      key={t.id}
+                      onClick={() => setTransferFilter(t.id)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
+                        transferFilter === t.id
+                          ? "bg-emerald-500/20 border-emerald-500/50 text-emerald-300"
+                          : "bg-surface-900 border-surface-700 text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+                {transfers.length > 0 && (
                   <button
-                    key={t.id}
-                    onClick={() => setTransferFilter(t.id)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
-                      transferFilter === t.id
-                        ? "bg-emerald-500/20 border-emerald-500/50 text-emerald-300"
-                        : "bg-surface-900 border-surface-700 text-slate-400 hover:text-white"
-                    }`}
+                    onClick={handleClearHistory}
+                    className="px-3 py-1.5 rounded-lg bg-surface-900 hover:bg-surface-800 border border-surface-700 text-xs text-slate-400 hover:text-rose-300 flex items-center gap-1.5 transition"
                   >
-                    {t.label}
+                    <Trash2 className="w-3.5 h-3.5" /> Clear History
                   </button>
-                ))}
+                )}
               </div>
 
               <div className="space-y-2">
@@ -1160,16 +1334,29 @@ export default function App() {
                         ? 100
                         : 0;
                     const isRecv = t.direction === "receive";
+                    const isActive =
+                      t.status === "transferring" ||
+                      t.status === "connecting" ||
+                      t.status === "waiting_approval";
                     const statusColor =
-                      t.status === "rejected" || t.status === "incomplete"
+                      t.status === "rejected" || t.status === "incomplete" || t.status === "failed"
                         ? "text-rose-400"
+                        : t.status === "cancelled"
+                        ? "text-amber-400"
                         : t.status === "waiting_approval"
                         ? "text-amber-300"
                         : "text-emerald-400";
+                    const barColor =
+                      t.status === "rejected" || t.status === "failed"
+                        ? "bg-rose-500"
+                        : t.status === "cancelled"
+                        ? "bg-amber-500"
+                        : "bg-emerald-500";
+                    const etaLabel = formatEta(t.eta_secs);
                     return (
                       <div
                         key={t.transfer_id}
-                        className="p-3 rounded-lg bg-surface-900 border border-surface-700 space-y-1.5 text-xs"
+                        className="p-3 rounded-lg bg-surface-900 border border-surface-700 space-y-2 text-xs"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-semibold text-white flex items-center gap-2 min-w-0">
@@ -1182,6 +1369,11 @@ export default function App() {
                             >
                               {isRecv ? "RECEIVED" : "SENT"}
                             </span>
+                            {t.is_text && (
+                              <span className="px-1.5 py-0.5 rounded bg-violet-500/20 border border-violet-500/40 text-violet-300 text-[10px] font-bold shrink-0">
+                                {isHttpUrl(t.text_content) ? "LINK" : "TEXT"}
+                              </span>
+                            )}
                             <span className="truncate">{t.filename}</span>
                             {t.is_folder && (
                               <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-mono shrink-0">
@@ -1189,18 +1381,63 @@ export default function App() {
                               </span>
                             )}
                           </span>
-                          <span className="text-slate-400 font-mono shrink-0">
-                            {formatBytes(t.bytes_transferred)} / {formatBytes(t.total_bytes)} ({pct}%)
-                          </span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {t.status === "transferring" && t.speed_bps > 0 && (
+                              <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono text-[11px]">
+                                {formatBytesPerSec(t.speed_bps)}
+                                {etaLabel ? ` • ${etaLabel}` : ""}
+                              </span>
+                            )}
+                            {!t.is_text && (
+                              <span className="text-slate-400 font-mono">
+                                {formatBytes(t.bytes_transferred)} / {formatBytes(t.total_bytes)} ({pct}%)
+                              </span>
+                            )}
+                            {isActive && (
+                              <button
+                                onClick={() => handleCancelTransfer(t.transfer_id)}
+                                title="Cancel transfer"
+                                className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 border border-rose-500/40 text-rose-300 text-[11px] font-semibold flex items-center gap-1"
+                              >
+                                <XCircle className="w-3 h-3" /> Cancel
+                              </button>
+                            )}
+                          </div>
                         </div>
-                        <div className="w-full h-1.5 rounded-full bg-surface-800 overflow-hidden">
-                          <div
-                            className={`h-full transition-all ${
-                              t.status === "rejected" ? "bg-rose-500" : "bg-emerald-500"
-                            }`}
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
+
+                        {t.is_text && t.text_content ? (
+                          <div className="p-2.5 rounded-lg bg-surface-950 border border-surface-800 flex items-center justify-between gap-2">
+                            <span className="text-slate-200 font-mono text-[11px] break-all">
+                              {t.text_content}
+                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                onClick={() => copyText(t.text_content!, "text")}
+                                className="px-2.5 py-1 rounded bg-surface-800 hover:bg-surface-700 border border-surface-600 text-slate-200 text-[11px] font-semibold flex items-center gap-1"
+                              >
+                                <Copy className="w-3 h-3 text-emerald-400" /> Copy
+                              </button>
+                              {isHttpUrl(t.text_content) && (
+                                <a
+                                  href={t.text_content.trim()}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold flex items-center gap-1"
+                                >
+                                  <ExternalLink className="w-3 h-3" /> Open
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="w-full h-1.5 rounded-full bg-surface-800 overflow-hidden">
+                            <div
+                              className={`h-full transition-all ${barColor}`}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        )}
+
                         <div className="text-[11px] text-slate-400 flex justify-between items-center">
                           <span className="flex items-center gap-1.5">
                             <span className="text-slate-300 font-medium">
@@ -1216,6 +1453,206 @@ export default function App() {
                     );
                   })
                 )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 5: SETTINGS */}
+          {tab === "settings" && (
+            <div className="space-y-5 max-w-3xl">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="text-lg font-bold text-white flex items-center gap-2">
+                    <Settings className="w-5 h-5 text-emerald-400" /> LanGuard Settings
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    Customize your device name, receive folder, confirmation policy, duplicate handling, and auto-sorting.
+                  </p>
+                </div>
+                <button
+                  disabled={savingSettings}
+                  onClick={handleSaveSettings}
+                  className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  {savingSettings ? "Saving..." : "Save Settings"}
+                </button>
+              </div>
+
+              {/* Device Identity */}
+              <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 space-y-2.5">
+                <div>
+                  <div className="text-sm font-bold text-white">Custom Device Name</div>
+                  <div className="text-xs text-slate-400">
+                    Shown to nearby PCs and Android phones on the LAN discovery list and sender labels.
+                  </div>
+                </div>
+                <input
+                  value={settingsDraft.device_name}
+                  onChange={(e) =>
+                    setSettingsDraft((prev) => ({ ...prev, device_name: e.target.value }))
+                  }
+                  placeholder="e.g. Tammam's Laptop"
+                  className="w-full px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-white"
+                />
+              </div>
+
+              {/* Receive Folder */}
+              <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 space-y-3">
+                <div>
+                  <div className="text-sm font-bold text-white">Default Receive Folder</div>
+                  <div className="text-xs text-slate-400">
+                    Where incoming files and game folders are saved. Persisted permanently across restarts.
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    value={settingsDraft.receive_folder ?? snap?.effective_drops_folder ?? ""}
+                    readOnly
+                    className="flex-1 px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-emerald-300 font-mono"
+                  />
+                  <button
+                    onClick={handlePickReceiveFolder}
+                    className="px-3 py-2 rounded-lg bg-surface-800 hover:bg-surface-700 border border-surface-600 text-xs text-slate-200 font-semibold flex items-center gap-1.5 shrink-0"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-amber-400" /> Change Folder
+                  </button>
+                  <button
+                    onClick={handleResetReceiveFolder}
+                    title="Reset to Downloads/LanGuard Drops"
+                    className="px-3 py-2 rounded-lg bg-surface-800 hover:bg-surface-700 border border-surface-600 text-xs text-slate-300 flex items-center gap-1.5 shrink-0"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" /> Reset
+                  </button>
+                </div>
+              </div>
+
+              {/* Receive Policy */}
+              <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 space-y-3">
+                <div>
+                  <div className="text-sm font-bold text-white">Incoming Transfer Policy</div>
+                  <div className="text-xs text-slate-400">
+                    Control whether incoming files ask for confirmation before downloading.
+                  </div>
+                </div>
+                <div className="grid grid-cols-3 gap-2.5 text-xs">
+                  {[
+                    {
+                      id: "always_ask",
+                      title: "Always Ask",
+                      desc: "Show Allow / Reject dialog for every incoming drop.",
+                    },
+                    {
+                      id: "auto_trusted",
+                      title: "Auto-Accept Trusted",
+                      desc: "Auto-accept from 5-min trusted senders; ask others.",
+                    },
+                    {
+                      id: "auto_all",
+                      title: "Auto-Accept All",
+                      desc: "Accept all LAN transfers immediately without prompting.",
+                    },
+                  ].map((opt) => {
+                    const active = settingsDraft.receive_policy === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        onClick={() =>
+                          setSettingsDraft((prev) => ({ ...prev, receive_policy: opt.id }))
+                        }
+                        className={`p-3 rounded-lg text-left border transition ${
+                          active
+                            ? "bg-emerald-500/15 border-emerald-500/50 text-white"
+                            : "bg-surface-950 border-surface-700 text-slate-300 hover:border-surface-600"
+                        }`}
+                      >
+                        <div className="font-semibold flex items-center justify-between">
+                          <span>{opt.title}</span>
+                          {active && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />}
+                        </div>
+                        <div className="text-[11px] text-slate-400 mt-1">{opt.desc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Duplicate Handling + Auto-Sort */}
+              <div className="grid grid-cols-2 gap-4">
+                <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 space-y-3">
+                  <div>
+                    <div className="text-sm font-bold text-white">Duplicate Files</div>
+                    <div className="text-xs text-slate-400">
+                      What to do if a received file already exists in the folder.
+                    </div>
+                  </div>
+                  <div className="space-y-2 text-xs">
+                    {[
+                      { id: "auto_rename", title: "Auto-Rename", desc: "Save as file (1).mp4" },
+                      { id: "overwrite", title: "Overwrite", desc: "Replace the existing file" },
+                    ].map((opt) => {
+                      const active = settingsDraft.duplicate_policy === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          onClick={() =>
+                            setSettingsDraft((prev) => ({ ...prev, duplicate_policy: opt.id }))
+                          }
+                          className={`w-full p-2.5 rounded-lg text-left border flex items-center justify-between transition ${
+                            active
+                              ? "bg-emerald-500/15 border-emerald-500/50 text-white"
+                              : "bg-surface-950 border-surface-700 text-slate-300"
+                          }`}
+                        >
+                          <div>
+                            <div className="font-semibold">{opt.title}</div>
+                            <div className="text-[11px] text-slate-400">{opt.desc}</div>
+                          </div>
+                          {active && <CheckCircle2 className="w-4 h-4 text-emerald-400" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="p-4 rounded-xl bg-surface-900 border border-surface-700 flex flex-col justify-between space-y-3">
+                  <div>
+                    <div className="text-sm font-bold text-white">Auto-Sort into Subfolders</div>
+                    <div className="text-xs text-slate-400 mt-1">
+                      Automatically organize received single files into{" "}
+                      <code className="text-emerald-300">Images/</code>,{" "}
+                      <code className="text-sky-300">Videos/</code>,{" "}
+                      <code className="text-violet-300">APKs/</code>, and{" "}
+                      <code className="text-slate-300">Files/</code>. Whole transferred folders always stay intact.
+                    </div>
+                  </div>
+                  <button
+                    onClick={() =>
+                      setSettingsDraft((prev) => ({
+                        ...prev,
+                        auto_sort_subfolders: !prev.auto_sort_subfolders,
+                      }))
+                    }
+                    className={`w-full py-2.5 px-3 rounded-lg text-xs font-semibold border transition flex items-center justify-between ${
+                      settingsDraft.auto_sort_subfolders
+                        ? "bg-emerald-500/20 border-emerald-500/50 text-emerald-300"
+                        : "bg-surface-950 border-surface-700 text-slate-400"
+                    }`}
+                  >
+                    <span>
+                      {settingsDraft.auto_sort_subfolders ? "Auto-Sort Enabled (ON)" : "Auto-Sort Disabled (OFF)"}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        settingsDraft.auto_sort_subfolders
+                          ? "bg-emerald-500 text-surface-950"
+                          : "bg-surface-700 text-slate-300"
+                      }`}
+                    >
+                      {settingsDraft.auto_sort_subfolders ? "ON" : "OFF"}
+                    </span>
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -1244,7 +1681,7 @@ export default function App() {
         </div>
         <div className="flex items-center gap-3 text-slate-400">
           <span className="text-emerald-400">● Dead-Man&apos;s Switch: Armed (Dynamic WFP + SSID Guard)</span>
-          <span>v1.3.0</span>
+          <span>v1.4.0</span>
         </div>
       </footer>
 

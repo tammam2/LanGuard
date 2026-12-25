@@ -1,10 +1,15 @@
 package com.languard.drop
 
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -34,20 +39,30 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Android
+import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.InstallMobile
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PermMedia
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.material.icons.filled.TextSnippet
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -61,14 +76,20 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -88,6 +109,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -105,9 +127,17 @@ private val Amber = Color(0xFFF59E0B)
 private val Violet = Color(0xFFA78BFA)
 private val Rose = Color(0xFFF43F5E)
 
+private enum class MainTab { DROP, SETTINGS }
 private enum class TransferTab { ALL, RECEIVED, SENT }
 
+private fun isHttpUrl(text: String?): Boolean {
+    if (text.isNullOrBlank()) return false
+    val t = text.trim()
+    return t.startsWith("http://", ignoreCase = true) || t.startsWith("https://", ignoreCase = true)
+}
+
 class MainActivity : ComponentActivity() {
+    private lateinit var settingsStore: SettingsStore
     private lateinit var discovery: LanDiscoveryEngine
     private lateinit var fileDrop: FileDropEngine
     private val pendingSharedUris = MutableStateFlow<List<Uri>>(emptyList())
@@ -115,8 +145,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        discovery = LanDiscoveryEngine(this, lifecycleScope)
-        fileDrop = FileDropEngine(this, lifecycleScope) { discovery.deviceName }
+        settingsStore = SettingsStore(this)
+        discovery = LanDiscoveryEngine(this, lifecycleScope) { settingsStore.current.deviceName }
+        fileDrop = FileDropEngine(this, lifecycleScope, settingsStore)
         discovery.start()
         fileDrop.startServer()
 
@@ -131,6 +162,7 @@ class MainActivity : ComponentActivity() {
                 )
             ) {
                 LanGuardDropScreen(
+                    settingsStore = settingsStore,
                     discovery = discovery,
                     fileDrop = fileDrop,
                     pendingSharedUrisFlow = pendingSharedUris,
@@ -183,6 +215,7 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LanGuardDropScreen(
+    settingsStore: SettingsStore,
     discovery: LanDiscoveryEngine,
     fileDrop: FileDropEngine,
     pendingSharedUrisFlow: MutableStateFlow<List<Uri>>,
@@ -191,16 +224,32 @@ fun LanGuardDropScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    val settings by settingsStore.settings.collectAsState()
     val localIp by discovery.localIp.collectAsState()
     val peers by discovery.peers.collectAsState()
     val transfers by fileDrop.transfers.collectAsState()
     val pendingIncoming by fileDrop.pendingIncoming.collectAsState()
     val pendingShared by pendingSharedUrisFlow.collectAsState()
 
+    var mainTab by remember { mutableStateOf(MainTab.DROP) }
     var targetIp by remember { mutableStateOf("") }
     var targetName by remember { mutableStateOf("") }
     var showAppPicker by remember { mutableStateOf(false) }
     var selectedTab by remember { mutableStateOf(TransferTab.ALL) }
+    var textToSend by remember { mutableStateOf("") }
+
+    // Keep Screen Awake toggle
+    DisposableEffect(settings.keepScreenAwake) {
+        val window = (context as? Activity)?.window
+        if (settings.keepScreenAwake) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     LaunchedEffect(peers) {
         if (targetIp.isBlank() && peers.isNotEmpty()) {
@@ -217,6 +266,20 @@ fun LanGuardDropScreen(
         }
         val name = peers.find { it.ip == ip }?.username ?: targetName.ifBlank { ip }
         return ip to name
+    }
+
+    fun copyToClipboard(text: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("LanGuard Drop", text))
+        Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+    }
+
+    fun readFromClipboard(): String {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clip = cm?.primaryClip
+        return if (clip != null && clip.itemCount > 0) {
+            clip.getItemAt(0).coerceToText(context)?.toString().orEmpty()
+        } else ""
     }
 
     val galleryPicker = rememberLauncherForActivityResult(
@@ -243,6 +306,22 @@ fun LanGuardDropScreen(
         if (treeUri != null) {
             val target = requireTargetIp() ?: return@rememberLauncherForActivityResult
             scope.launch { fileDrop.sendFolderTree(target.first, target.second, treeUri) }
+        }
+    }
+
+    val receiveFolderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            try {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            } catch (_: Exception) {
+            }
+            val doc = DocumentFile.fromTreeUri(context, treeUri)
+            val label = doc?.name ?: treeUri.lastPathSegment ?: "Custom Folder"
+            settingsStore.setReceiveFolder(treeUri.toString(), label)
+            Toast.makeText(context, "Receive folder set to: $label", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -377,369 +456,520 @@ fun LanGuardDropScreen(
     }
 
     Scaffold(
-        containerColor = BgDark
-    ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .padding(innerPadding)
-                .padding(horizontal = 16.dp),
-            contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            // POLISHED HEADER (Refresh button properly aligned inside screen)
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Emerald.copy(alpha = 0.16f))
-                            .border(1.dp, Emerald.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Default.Shield, contentDescription = null, tint = Emerald)
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "LanGuard Drop",
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 18.sp,
-                            maxLines = 1
-                        )
-                        Text(
-                            "$localIp • LAN Only",
-                            color = Emerald,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            discovery.refreshNow()
-                            Toast.makeText(context, "Scanning LAN...", Toast.LENGTH_SHORT).show()
-                        },
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(CardElevated)
-                            .border(1.dp, CardBorder, RoundedCornerShape(12.dp))
-                    ) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = Color.White)
-                    }
-                }
-            }
-
-            // PENDING SHARE INTENT BANNER
-            if (pendingShared.isNotEmpty()) {
-                item {
-                    Surface(
-                        color = Emerald.copy(alpha = 0.15f),
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .border(1.dp, Emerald.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    "${pendingShared.size} shared item(s) ready",
-                                    color = Color.White,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontSize = 13.sp
-                                )
-                                Text(
-                                    "Pick a target device below and tap Send",
-                                    color = Color(0xFFA7F3D0),
-                                    fontSize = 11.sp
-                                )
-                            }
-                            Button(
-                                onClick = {
-                                    val target = requireTargetIp() ?: return@Button
-                                    val toSend = pendingShared.toList()
-                                    onClearShared()
-                                    scope.launch {
-                                        fileDrop.sendUris(target.first, target.second, toSend)
-                                    }
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = Emerald),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Send", fontSize = 12.sp, color = BgDark, fontWeight = FontWeight.Bold)
-                            }
-                            IconButton(onClick = onClearShared) {
-                                Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = Color.LightGray)
-                            }
-                        }
-                    }
-                }
-            }
-
-            // DISCOVERED LAN DEVICES
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Nearby LAN Devices (${peers.size})",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
+        containerColor = BgDark,
+        bottomBar = {
+            NavigationBar(
+                containerColor = CardDark,
+                tonalElevation = 0.dp
+            ) {
+                NavigationBarItem(
+                    selected = mainTab == MainTab.DROP,
+                    onClick = { mainTab = MainTab.DROP },
+                    icon = { Icon(Icons.Default.SwapVert, contentDescription = "Drop") },
+                    label = { Text("Drop", fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = Emerald,
+                        selectedTextColor = Emerald,
+                        unselectedIconColor = Color(0xFF94A3B8),
+                        unselectedTextColor = Color(0xFF94A3B8),
+                        indicatorColor = Emerald.copy(alpha = 0.16f)
                     )
-                    if (peers.isEmpty()) {
+                )
+                NavigationBarItem(
+                    selected = mainTab == MainTab.SETTINGS,
+                    onClick = { mainTab = MainTab.SETTINGS },
+                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                    label = { Text("Settings", fontSize = 11.sp, fontWeight = FontWeight.SemiBold) },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = Emerald,
+                        selectedTextColor = Emerald,
+                        unselectedIconColor = Color(0xFF94A3B8),
+                        unselectedTextColor = Color(0xFF94A3B8),
+                        indicatorColor = Emerald.copy(alpha = 0.16f)
+                    )
+                )
+            }
+        }
+    ) { innerPadding ->
+        if (mainTab == MainTab.SETTINGS) {
+            SettingsTabContent(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .padding(innerPadding)
+                    .padding(horizontal = 16.dp),
+                settings = settings,
+                onSaveDeviceName = { newName ->
+                    settingsStore.update { it.copy(deviceName = newName) }
+                    discovery.refreshNow()
+                    Toast.makeText(context, "Device name saved: $newName", Toast.LENGTH_SHORT).show()
+                },
+                onPickReceiveFolder = { receiveFolderPicker.launch(null) },
+                onResetReceiveFolder = {
+                    settingsStore.resetReceiveFolder()
+                    Toast.makeText(context, "Reset to Downloads/LanGuard Drops", Toast.LENGTH_SHORT).show()
+                },
+                onReceivePolicyChange = { policy ->
+                    settingsStore.update { it.copy(receivePolicy = policy) }
+                },
+                onDuplicatePolicyChange = { dup ->
+                    settingsStore.update { it.copy(duplicatePolicy = dup) }
+                },
+                onAutoSortChange = { enabled ->
+                    settingsStore.update { it.copy(autoSortSubfolders = enabled) }
+                },
+                onKeepScreenAwakeChange = { enabled ->
+                    settingsStore.update { it.copy(keepScreenAwake = enabled) }
+                }
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .padding(innerPadding)
+                    .padding(horizontal = 16.dp),
+                contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                // HEADER
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
                         Box(
                             modifier = Modifier
-                                .fillMaxWidth()
+                                .size(42.dp)
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(CardDark)
-                                .border(1.dp, CardBorder, RoundedCornerShape(12.dp))
-                                .padding(14.dp)
+                                .background(Emerald.copy(alpha = 0.16f))
+                                .border(1.dp, Emerald.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
+                            contentAlignment = Alignment.Center
                         ) {
+                            Icon(Icons.Default.Shield, contentDescription = null, tint = Emerald)
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "Scanning Wi-Fi / Hotspot for LanGuard PCs or Phones... You can also type an IP below.",
-                                color = Color(0xFF94A3B8),
-                                fontSize = 12.sp
+                                "LanGuard Drop",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp,
+                                maxLines = 1
+                            )
+                            Text(
+                                "${settings.deviceName} • $localIp",
+                                color = Emerald,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                    } else {
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            items(peers, key = { it.peerId }) { peer ->
-                                val selected = targetIp == peer.ip
-                                val isAndroid = peer.hostname.equals("Android", ignoreCase = true)
-                                Column(
-                                    modifier = Modifier
-                                        .width(164.dp)
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(if (selected) Emerald.copy(alpha = 0.16f) else CardDark)
-                                        .border(
-                                            if (selected) 1.5.dp else 1.dp,
-                                            if (selected) Emerald else CardBorder,
-                                            RoundedCornerShape(14.dp)
-                                        )
-                                        .clickable {
-                                            targetIp = peer.ip
-                                            targetName = peer.username
-                                        }
-                                        .padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(3.dp)
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(
-                                            if (isAndroid) Icons.Default.PhoneAndroid else Icons.Default.Computer,
-                                            contentDescription = null,
-                                            tint = if (selected) Emerald else Sky,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            peer.username,
-                                            color = Color.White,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 13.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
+                        IconButton(
+                            onClick = {
+                                discovery.refreshNow()
+                                Toast.makeText(context, "Scanning LAN...", Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(CardElevated)
+                                .border(1.dp, CardBorder, RoundedCornerShape(12.dp))
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = Color.White)
+                        }
+                    }
+                }
+
+                // PENDING SHARE INTENT BANNER
+                if (pendingShared.isNotEmpty()) {
+                    item {
+                        Surface(
+                            color = Emerald.copy(alpha = 0.15f),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, Emerald.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        peer.ip,
-                                        color = Color(0xFFCBD5E1),
-                                        fontFamily = FontFamily.Monospace,
+                                        "${pendingShared.size} shared item(s) ready",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 13.sp
+                                    )
+                                    Text(
+                                        "Pick a target device below and tap Send",
+                                        color = Color(0xFFA7F3D0),
                                         fontSize = 11.sp
                                     )
-                                    Text(
-                                        if (peer.pingMs != null) "${peer.pingMs} ms • Ready" else "Online",
-                                        color = Emerald,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
+                                }
+                                Button(
+                                    onClick = {
+                                        val target = requireTargetIp() ?: return@Button
+                                        val toSend = pendingShared.toList()
+                                        onClearShared()
+                                        scope.launch {
+                                            fileDrop.sendUris(target.first, target.second, toSend)
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Emerald),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Send", fontSize = 12.sp, color = BgDark, fontWeight = FontWeight.Bold)
+                                }
+                                IconButton(onClick = onClearShared) {
+                                    Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = Color.LightGray)
                                 }
                             }
                         }
                     }
-
-                    OutlinedTextField(
-                        value = targetIp,
-                        onValueChange = { targetIp = it },
-                        label = { Text("Target Device IP", fontSize = 12.sp) },
-                        placeholder = { Text("e.g. 192.168.137.1", fontSize = 12.sp) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = Emerald,
-                            unfocusedBorderColor = CardBorder,
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White
-                        )
-                    )
                 }
-            }
 
-            // SYMMETRICAL 2x2 QUICK SEND TILES
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "Send Over LAN (0 B Internet)",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        QuickSendTile(
-                            modifier = Modifier.weight(1f),
-                            title = "Gallery",
-                            subtitle = "Photos & Videos",
-                            icon = Icons.Default.PermMedia,
-                            accent = Sky
-                        ) {
-                            if (requireTargetIp() != null) {
-                                galleryPicker.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                // DISCOVERED LAN DEVICES
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Nearby LAN Devices (${peers.size})",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (peers.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(CardDark)
+                                    .border(1.dp, CardBorder, RoundedCornerShape(12.dp))
+                                    .padding(14.dp)
+                            ) {
+                                Text(
+                                    "Scanning Wi-Fi / LAN for LanGuard PCs or Phones... You can also type an IP below.",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 12.sp
                                 )
                             }
-                        }
-                        QuickSendTile(
-                            modifier = Modifier.weight(1f),
-                            title = "Files",
-                            subtitle = "Single or Multi",
-                            icon = Icons.Default.InsertDriveFile,
-                            accent = Emerald
-                        ) {
-                            if (requireTargetIp() != null) {
-                                filesPicker.launch(arrayOf("*/*"))
+                        } else {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                items(peers, key = { it.peerId }) { peer ->
+                                    val selected = targetIp == peer.ip
+                                    val isAndroid = peer.hostname.equals("Android", ignoreCase = true)
+                                    Column(
+                                        modifier = Modifier
+                                            .width(164.dp)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(if (selected) Emerald.copy(alpha = 0.16f) else CardDark)
+                                            .border(
+                                                if (selected) 1.5.dp else 1.dp,
+                                                if (selected) Emerald else CardBorder,
+                                                RoundedCornerShape(14.dp)
+                                            )
+                                            .clickable {
+                                                targetIp = peer.ip
+                                                targetName = peer.username
+                                            }
+                                            .padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(
+                                                if (isAndroid) Icons.Default.PhoneAndroid else Icons.Default.Computer,
+                                                contentDescription = null,
+                                                tint = if (selected) Emerald else Sky,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                peer.username,
+                                                color = Color.White,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 13.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Text(
+                                            peer.ip,
+                                            color = Color(0xFFCBD5E1),
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.sp
+                                        )
+                                        Text(
+                                            if (peer.pingMs != null) "${peer.pingMs} ms • Ready" else "Online",
+                                            color = Emerald,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                }
                             }
                         }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        QuickSendTile(
-                            modifier = Modifier.weight(1f),
-                            title = "Folder",
-                            subtitle = "Whole Folder",
-                            icon = Icons.Default.Folder,
-                            accent = Amber
-                        ) {
-                            if (requireTargetIp() != null) {
-                                folderPicker.launch(null)
-                            }
-                        }
-                        QuickSendTile(
-                            modifier = Modifier.weight(1f),
-                            title = "Apps (APK)",
-                            subtitle = "Installed Apps",
-                            icon = Icons.Default.Android,
-                            accent = Violet
-                        ) {
-                            if (requireTargetIp() != null) {
-                                showAppPicker = true
-                            }
-                        }
-                    }
-                }
-            }
 
-            // TRANSFERS HEADER + ALL / RECEIVED / SENT TABS
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            "Transfers",
-                            color = Color.White,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            "Downloads/LanGuard Drops",
-                            color = Color(0xFF64748B),
-                            fontSize = 11.sp
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        TransferFilterChip(
-                            modifier = Modifier.weight(1f),
-                            label = "All (${transfers.size})",
-                            selected = selectedTab == TransferTab.ALL,
-                            accent = Emerald,
-                            onClick = { selectedTab = TransferTab.ALL }
-                        )
-                        TransferFilterChip(
-                            modifier = Modifier.weight(1f),
-                            label = "Received ($receivedCount)",
-                            selected = selectedTab == TransferTab.RECEIVED,
-                            accent = Sky,
-                            onClick = { selectedTab = TransferTab.RECEIVED }
-                        )
-                        TransferFilterChip(
-                            modifier = Modifier.weight(1f),
-                            label = "Sent ($sentCount)",
-                            selected = selectedTab == TransferTab.SENT,
-                            accent = Violet,
-                            onClick = { selectedTab = TransferTab.SENT }
+                        OutlinedTextField(
+                            value = targetIp,
+                            onValueChange = { targetIp = it },
+                            label = { Text("Target Device IP", fontSize = 12.sp) },
+                            placeholder = { Text("e.g. 192.168.137.1", fontSize = 12.sp) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = Emerald,
+                                unfocusedBorderColor = CardBorder,
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color.White
+                            )
                         )
                     }
                 }
-            }
 
-            if (visibleTransfers.isEmpty()) {
+                // SYMMETRICAL 2x2 QUICK SEND TILES
                 item {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(CardDark)
-                            .border(1.dp, CardBorder, RoundedCornerShape(14.dp))
-                            .padding(22.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            when (selectedTab) {
-                                TransferTab.ALL -> "Ready to send or receive files, photos, folders, and APKs at full Wi-Fi speed."
-                                TransferTab.RECEIVED -> "No received files yet."
-                                TransferTab.SENT -> "No sent files yet."
-                            },
-                            color = Color(0xFF64748B),
-                            fontSize = 12.sp
+                            "Send Over LAN (0 B Internet)",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            QuickSendTile(
+                                modifier = Modifier.weight(1f),
+                                title = "Gallery",
+                                subtitle = "Photos & Videos",
+                                icon = Icons.Default.PermMedia,
+                                accent = Sky
+                            ) {
+                                if (requireTargetIp() != null) {
+                                    galleryPicker.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                                    )
+                                }
+                            }
+                            QuickSendTile(
+                                modifier = Modifier.weight(1f),
+                                title = "Files",
+                                subtitle = "Single or Multi",
+                                icon = Icons.Default.InsertDriveFile,
+                                accent = Emerald
+                            ) {
+                                if (requireTargetIp() != null) {
+                                    filesPicker.launch(arrayOf("*/*"))
+                                }
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            QuickSendTile(
+                                modifier = Modifier.weight(1f),
+                                title = "Folder",
+                                subtitle = "Whole Folder",
+                                icon = Icons.Default.Folder,
+                                accent = Amber
+                            ) {
+                                if (requireTargetIp() != null) {
+                                    folderPicker.launch(null)
+                                }
+                            }
+                            QuickSendTile(
+                                modifier = Modifier.weight(1f),
+                                title = "Apps (APK)",
+                                subtitle = "Installed Apps",
+                                icon = Icons.Default.Android,
+                                accent = Violet
+                            ) {
+                                if (requireTargetIp() != null) {
+                                    showAppPicker = true
+                                }
+                            }
+                        }
+
+                        // TEXT / LINK CLIPBOARD DROP BAR
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(CardDark)
+                                .border(1.dp, CardBorder, RoundedCornerShape(14.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    val pasted = readFromClipboard()
+                                    if (pasted.isNotBlank()) textToSend = pasted
+                                    else Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(Icons.Default.ContentPaste, contentDescription = "Paste", tint = Violet, modifier = Modifier.size(20.dp))
+                            }
+                            OutlinedTextField(
+                                value = textToSend,
+                                onValueChange = { textToSend = it },
+                                placeholder = { Text("Send text or link...", fontSize = 12.sp) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = Violet,
+                                    unfocusedBorderColor = CardBorder,
+                                    focusedTextColor = Color.White,
+                                    unfocusedTextColor = Color.White
+                                )
+                            )
+                            Button(
+                                enabled = textToSend.isNotBlank(),
+                                onClick = {
+                                    val target = requireTargetIp() ?: return@Button
+                                    val payload = textToSend.trim()
+                                    textToSend = ""
+                                    scope.launch {
+                                        fileDrop.sendText(target.first, target.second, payload)
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Violet),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Icon(Icons.Default.Send, contentDescription = "Send text", tint = BgDark, modifier = Modifier.size(16.dp))
+                            }
+                        }
                     }
                 }
-            } else {
-                items(visibleTransfers, key = { it.transferId }) { t ->
-                    TransferCard(
-                        item = t,
-                        onInstall = { uri ->
-                            scope.launch {
-                                ApkInstaller.installApkOrBundle(context, uri, t.filename)
+
+                // TRANSFERS HEADER + ALL / RECEIVED / SENT TABS + CLEAR HISTORY
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "Transfers",
+                                    color = Color.White,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    settings.receiveFolderLabel,
+                                    color = Color(0xFF64748B),
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
-                        },
-                        onOpen = { uri ->
-                            ApkInstaller.openFile(context, uri, t.filename)
+                            if (transfers.isNotEmpty()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        fileDrop.clearHistory()
+                                        Toast.makeText(context, "Cleared history", Toast.LENGTH_SHORT).show()
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Icon(Icons.Default.DeleteSweep, contentDescription = null, tint = Color(0xFF94A3B8), modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Clear", color = Color(0xFFCBD5E1), fontSize = 11.sp)
+                                }
+                            }
                         }
-                    )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            TransferFilterChip(
+                                modifier = Modifier.weight(1f),
+                                label = "All (${transfers.size})",
+                                selected = selectedTab == TransferTab.ALL,
+                                accent = Emerald,
+                                onClick = { selectedTab = TransferTab.ALL }
+                            )
+                            TransferFilterChip(
+                                modifier = Modifier.weight(1f),
+                                label = "Received ($receivedCount)",
+                                selected = selectedTab == TransferTab.RECEIVED,
+                                accent = Sky,
+                                onClick = { selectedTab = TransferTab.RECEIVED }
+                            )
+                            TransferFilterChip(
+                                modifier = Modifier.weight(1f),
+                                label = "Sent ($sentCount)",
+                                selected = selectedTab == TransferTab.SENT,
+                                accent = Violet,
+                                onClick = { selectedTab = TransferTab.SENT }
+                            )
+                        }
+                    }
+                }
+
+                if (visibleTransfers.isEmpty()) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(CardDark)
+                                .border(1.dp, CardBorder, RoundedCornerShape(14.dp))
+                                .padding(22.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                when (selectedTab) {
+                                    TransferTab.ALL -> "Ready to send or receive files, photos, folders, APKs, and links at full Wi-Fi speed."
+                                    TransferTab.RECEIVED -> "No received items yet."
+                                    TransferTab.SENT -> "No sent items yet."
+                                },
+                                color = Color(0xFF64748B),
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                } else {
+                    items(visibleTransfers, key = { it.transferId }) { t ->
+                        TransferCard(
+                            item = t,
+                            onInstall = { uri ->
+                                scope.launch {
+                                    ApkInstaller.installApkOrBundle(context, uri, t.filename)
+                                }
+                            },
+                            onOpen = { uri ->
+                                ApkInstaller.openFile(context, uri, t.filename)
+                            },
+                            onCancel = { id ->
+                                fileDrop.cancelTransfer(id)
+                            },
+                            onCopyText = { txt ->
+                                copyToClipboard(txt)
+                            },
+                            onOpenUrl = { url ->
+                                try {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url.trim())))
+                                } catch (_: Exception) {
+                                    Toast.makeText(context, "No browser found to open link", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -762,6 +992,283 @@ fun LanGuardDropScreen(
                 }
             )
         }
+    }
+}
+
+@Composable
+private fun SettingsTabContent(
+    modifier: Modifier = Modifier,
+    settings: AppSettingsData,
+    onSaveDeviceName: (String) -> Unit,
+    onPickReceiveFolder: () -> Unit,
+    onResetReceiveFolder: () -> Unit,
+    onReceivePolicyChange: (String) -> Unit,
+    onDuplicatePolicyChange: (String) -> Unit,
+    onAutoSortChange: (Boolean) -> Unit,
+    onKeepScreenAwakeChange: (Boolean) -> Unit
+) {
+    var nameDraft by remember(settings.deviceName) { mutableStateOf(settings.deviceName) }
+
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(top = 12.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    "Settings",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 20.sp
+                )
+                Text(
+                    "LanGuard Drop v1.4.0 • Saved permanently on device",
+                    color = Color(0xFF94A3B8),
+                    fontSize = 12.sp
+                )
+            }
+        }
+
+        // Custom Device Name
+        item {
+            SettingsCard(
+                title = "Custom Device Name",
+                subtitle = "Shown to nearby PCs and phones on LAN discovery & sender badges."
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = nameDraft,
+                        onValueChange = { nameDraft = it },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Emerald,
+                            unfocusedBorderColor = CardBorder,
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White
+                        )
+                    )
+                    Button(
+                        enabled = nameDraft.isNotBlank() && nameDraft.trim() != settings.deviceName,
+                        onClick = { onSaveDeviceName(nameDraft.trim()) },
+                        colors = ButtonDefaults.buttonColors(containerColor = Emerald),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("Save", color = BgDark, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
+        // Default Receive Folder
+        item {
+            SettingsCard(
+                title = "Default Receive Folder",
+                subtitle = "Choose any folder on internal storage or SD card for received drops."
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(BgDark)
+                        .border(1.dp, CardBorder, RoundedCornerShape(10.dp))
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        settings.receiveFolderLabel,
+                        color = Emerald,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onPickReceiveFolder,
+                        colors = ButtonDefaults.buttonColors(containerColor = CardElevated),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, tint = Amber, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Change Folder", color = Color.White, fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onResetReceiveFolder,
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Default.RestartAlt, contentDescription = null, tint = Color(0xFF94A3B8), modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Reset", color = Color(0xFFCBD5E1), fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
+        // Receive Policy
+        item {
+            SettingsCard(
+                title = "Incoming Transfer Policy",
+                subtitle = "Control whether incoming files prompt for Allow / Reject."
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        Triple("always_ask", "Always Ask", "Prompt Allow / Reject for every transfer"),
+                        Triple("auto_trusted", "Auto-Accept Trusted", "Auto-accept 5-min trusted senders; ask others"),
+                        Triple("auto_all", "Auto-Accept All", "Accept all LAN transfers immediately")
+                    ).forEach { (id, title, desc) ->
+                        SettingsOptionRow(
+                            title = title,
+                            subtitle = desc,
+                            selected = settings.receivePolicy == id,
+                            onClick = { onReceivePolicyChange(id) }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Duplicate Handling
+        item {
+            SettingsCard(
+                title = "Duplicate File Handling",
+                subtitle = "What to do when a file with the same name already exists."
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SettingsOptionRow(
+                        modifier = Modifier.weight(1f),
+                        title = "Auto-Rename",
+                        subtitle = "file (1).mp4",
+                        selected = settings.duplicatePolicy == "auto_rename",
+                        onClick = { onDuplicatePolicyChange("auto_rename") }
+                    )
+                    SettingsOptionRow(
+                        modifier = Modifier.weight(1f),
+                        title = "Overwrite",
+                        subtitle = "Replace existing",
+                        selected = settings.duplicatePolicy == "overwrite",
+                        onClick = { onDuplicatePolicyChange("overwrite") }
+                    )
+                }
+            }
+        }
+
+        // Auto-Sort Subfolders + Keep Screen Awake
+        item {
+            SettingsCard(
+                title = "Organization & Transfer Power",
+                subtitle = "Keep files organized and prevent Wi-Fi sleep on large game transfers."
+            ) {
+                SettingsToggleRow(
+                    title = "Auto-Sort into Subfolders",
+                    subtitle = "Sort single files into Images/, Videos/, APKs/, Files/. Folders stay intact.",
+                    checked = settings.autoSortSubfolders,
+                    onCheckedChange = onAutoSortChange
+                )
+                SettingsToggleRow(
+                    title = "Keep Screen Awake",
+                    subtitle = "Prevents Android from dimming or throttling Wi-Fi during big transfers.",
+                    checked = settings.keepScreenAwake,
+                    onCheckedChange = onKeepScreenAwakeChange
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsCard(
+    title: String,
+    subtitle: String,
+    content: @Composable () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(CardDark)
+            .border(1.dp, CardBorder, RoundedCornerShape(14.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            Text(subtitle, color = Color(0xFF94A3B8), fontSize = 11.sp)
+        }
+        content()
+    }
+}
+
+@Composable
+private fun SettingsOptionRow(
+    modifier: Modifier = Modifier,
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) Emerald.copy(alpha = 0.14f) else BgDark)
+            .border(1.dp, if (selected) Emerald else CardBorder, RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+            Text(subtitle, color = Color(0xFF94A3B8), fontSize = 10.sp)
+        }
+        if (selected) {
+            Icon(Icons.Default.Check, contentDescription = null, tint = Emerald, modifier = Modifier.size(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(BgDark)
+            .border(1.dp, CardBorder, RoundedCornerShape(10.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+            Text(subtitle, color = Color(0xFF94A3B8), fontSize = 11.sp)
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = BgDark,
+                checkedTrackColor = Emerald
+            )
+        )
     }
 }
 
@@ -807,7 +1314,7 @@ private fun QuickSendTile(
 ) {
     Row(
         modifier = modifier
-            .height(76.dp)
+            .height(74.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(CardElevated)
             .border(1.dp, accent.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
@@ -849,7 +1356,10 @@ private fun QuickSendTile(
 private fun TransferCard(
     item: TransferItem,
     onInstall: (Uri) -> Unit,
-    onOpen: (Uri) -> Unit
+    onOpen: (Uri) -> Unit,
+    onCancel: (String) -> Unit,
+    onCopyText: (String) -> Unit,
+    onOpenUrl: (String) -> Unit
 ) {
     val pct = if (item.totalBytes > 0L) {
         (item.bytesTransferred.toFloat() / item.totalBytes.toFloat()).coerceIn(0f, 1f)
@@ -860,8 +1370,10 @@ private fun TransferCard(
     val isVideo = lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".mov")
     val isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp")
     val isRecv = item.direction == "receive"
+    val isActive = item.status == "transferring" || item.status == "connecting" || item.status == "waiting_approval"
 
     val icon = when {
+        item.isText -> if (isHttpUrl(item.textContent)) Icons.Default.Link else Icons.Default.TextSnippet
         item.isFolder -> Icons.Default.Folder
         isApk -> Icons.Default.Android
         isVideo -> Icons.Default.VideoFile
@@ -869,6 +1381,7 @@ private fun TransferCard(
         else -> Icons.Default.InsertDriveFile
     }
     val iconColor = when {
+        item.isText -> Violet
         item.isFolder -> Amber
         isApk -> Violet
         isVideo || isImage -> Sky
@@ -877,12 +1390,13 @@ private fun TransferCard(
 
     val statusColor = when (item.status) {
         "failed", "rejected" -> Rose
-        "waiting_approval" -> Amber
+        "cancelled", "waiting_approval" -> Amber
         else -> Emerald
     }
     val statusText = when (item.status) {
         "waiting_approval" -> "Waiting..."
         "rejected" -> "Rejected"
+        "cancelled" -> "Cancelled"
         "failed" -> "Failed"
         else -> "${(pct * 100).toInt()}%"
     }
@@ -932,12 +1446,23 @@ private fun TransferCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Text(
-                        text = "• ${formatBytes(item.totalBytes)}",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 11.sp,
-                        maxLines = 1
-                    )
+                    if (!item.isText) {
+                        Text(
+                            text = "• ${formatBytes(item.totalBytes)}",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 11.sp,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            if (isActive) {
+                IconButton(
+                    onClick = { onCancel(item.transferId) },
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(Icons.Default.Cancel, contentDescription = "Cancel", tint = Rose, modifier = Modifier.size(20.dp))
                 }
             }
 
@@ -950,59 +1475,118 @@ private fun TransferCard(
             )
         }
 
-        LinearProgressIndicator(
-            progress = { pct },
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(5.dp)
-                .clip(CircleShape),
-            color = statusColor,
-            trackColor = Color(0xFF1E293B)
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            val footerText = item.errorMessage ?: buildString {
-                if (item.isFolder) {
-                    append("${item.filesTransferred}/${item.totalFiles} files • ")
+        if (item.isText && !item.textContent.isNullOrBlank()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(BgDark)
+                    .border(1.dp, CardBorder, RoundedCornerShape(10.dp))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = item.textContent,
+                    color = Color(0xFFE2E8F0),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { onCopyText(item.textContent) },
+                        colors = ButtonDefaults.buttonColors(containerColor = Emerald),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, tint = BgDark, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Copy", fontSize = 11.sp, color = BgDark, fontWeight = FontWeight.Bold)
+                    }
+                    if (isHttpUrl(item.textContent)) {
+                        Button(
+                            onClick = { onOpenUrl(item.textContent) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Sky),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Icon(Icons.Default.OpenInNew, contentDescription = null, tint = BgDark, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Open Link", fontSize = 11.sp, color = BgDark, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
-                append("${formatBytes(item.bytesTransferred)} / ${formatBytes(item.totalBytes)}")
             }
-            Text(
-                text = footerText,
-                color = if (item.status == "failed" || item.status == "rejected") Rose else Color(0xFF94A3B8),
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
+        } else {
+            LinearProgressIndicator(
+                progress = { pct },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(5.dp)
+                    .clip(CircleShape),
+                color = statusColor,
+                trackColor = Color(0xFF1E293B)
             )
 
-            if (isRecv && item.status == "completed" && item.savedUri != null) {
-                Spacer(Modifier.width(8.dp))
-                if (isApk) {
-                    Button(
-                        onClick = { onInstall(item.savedUri) },
-                        colors = ButtonDefaults.buttonColors(containerColor = Violet),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(30.dp)
-                    ) {
-                        Icon(Icons.Default.InstallMobile, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Install", fontSize = 11.sp, color = BgDark, fontWeight = FontWeight.Bold)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val speedText = if (item.status == "transferring" && item.speedBps > 0L) {
+                    val spd = formatSpeed(item.speedBps)
+                    val eta = formatEta(item.etaSecs)
+                    if (eta.isNotEmpty()) "$spd • $eta" else spd
+                } else ""
+
+                val footerText = item.errorMessage ?: buildString {
+                    if (speedText.isNotEmpty()) {
+                        append("$speedText • ")
                     }
-                } else if (!item.isFolder) {
-                    Button(
-                        onClick = { onOpen(item.savedUri) },
-                        colors = ButtonDefaults.buttonColors(containerColor = Sky),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(30.dp)
-                    ) {
-                        Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Open", fontSize = 11.sp, color = BgDark, fontWeight = FontWeight.Bold)
+                    if (item.isFolder) {
+                        append("${item.filesTransferred}/${item.totalFiles} files • ")
+                    }
+                    append("${formatBytes(item.bytesTransferred)} / ${formatBytes(item.totalBytes)}")
+                }
+                Text(
+                    text = footerText,
+                    color = when (item.status) {
+                        "failed", "rejected" -> Rose
+                        "cancelled" -> Amber
+                        "transferring" -> if (speedText.isNotEmpty()) Emerald else Color(0xFF94A3B8)
+                        else -> Color(0xFF94A3B8)
+                    },
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+
+                if (isRecv && item.status == "completed" && item.savedUri != null) {
+                    Spacer(Modifier.width(8.dp))
+                    if (isApk) {
+                        Button(
+                            onClick = { onInstall(item.savedUri) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Violet),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Icon(Icons.Default.InstallMobile, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Install", fontSize = 11.sp, color = BgDark, fontWeight = FontWeight.Bold)
+                        }
+                    } else if (!item.isFolder) {
+                        Button(
+                            onClick = { onOpen(item.savedUri) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Sky),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Open", fontSize = 11.sp, color = BgDark, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }

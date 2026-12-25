@@ -12,9 +12,15 @@ permissions:
 jobs:
   build-android:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Read app version from package.json
+        id: ver
+        run: echo "version=$(node -p \"require('./package.json').version\")" >> "$GITHUB_OUTPUT"
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -34,16 +40,16 @@ jobs:
       - name: Prepare APK Asset
         run: |
           mkdir -p dist-apk
-          cp android/app/build/outputs/apk/release/app-release.apk dist-apk/LanGuard-Android-v1.3.0.apk
+          cp android/app/build/outputs/apk/release/app-release.apk "dist-apk/LanGuard-Android-v${{ steps.ver.outputs.version }}.apk"
 
-      - name: Upload Android APK to Combined GitHub Release
+      - name: Upload Android APK to Versioned GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: LanGuard v1.3.0 (Windows + Android)
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: LanGuard v${{ steps.ver.outputs.version }} (Windows + Android)
           make_latest: true
           files: |
-            dist-apk/LanGuard-Android-v1.3.0.apk
+            dist-apk/LanGuard-Android-v${{ steps.ver.outputs.version }}.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -73,11 +79,11 @@ jobs:
       - name: Build LanGuard (Tauri v2 NSIS + MSI + EXE)
         run: npm run tauri build
 
-      - name: Upload Windows Assets to Same Combined GitHub Release
+      - name: Upload Windows Assets to Same Versioned GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: LanGuard v1.3.0 (Windows + Android)
+          tag_name: v${{ needs.build-android.outputs.version }}
+          name: LanGuard v${{ needs.build-android.outputs.version }} (Windows + Android)
           make_latest: true
           files: |
             src-tauri/target/release/LanGuard.exe

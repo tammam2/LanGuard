@@ -1,10 +1,13 @@
 use crate::models::{FileTransferProgress, PendingIncomingTransfer};
+use crate::settings::default_drops_dir;
 use crate::state::AppState;
 use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::fs::File;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -19,7 +22,7 @@ const CHUNK_SIZE: usize = 256 * 1024; // 256 KB chunks for high-speed game folde
 struct DropHeader {
     transfer_id: String,
     #[serde(default = "default_kind")]
-    kind: String, // "file" | "folder"
+    kind: String, // "file" | "folder" | "text"
     filename: String,
     size: u64,
     #[serde(default = "default_one")]
@@ -49,14 +52,10 @@ fn default_one() -> u64 {
 }
 
 pub fn drops_directory() -> PathBuf {
-    let base = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("LanGuard Drops");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+    default_drops_dir()
 }
 
-/// Sanitize filename while preserving Arabic and all Unicode characters;
-/// strips only Windows/POSIX illegal path characters.
+/// Sanitize filename while preserving Arabic and all Unicode characters.
 fn sanitize_leaf_name(raw: &str, fallback: &str) -> String {
     let leaf = raw
         .replace('\\', "/")
@@ -81,8 +80,6 @@ fn sanitize_leaf_name(raw: &str, fallback: &str) -> String {
     }
 }
 
-/// Sanitize relative path from remote peer to prevent directory traversal
-/// while preserving Arabic and Unicode folder/file names.
 fn sanitize_rel_path(rel: &str) -> PathBuf {
     let normalized = rel.replace('\\', "/");
     let mut clean = PathBuf::new();
@@ -98,7 +95,59 @@ fn sanitize_rel_path(rel: &str) -> PathBuf {
     clean
 }
 
-/// Recursively collect all files inside a directory with relative paths and sizes.
+/// Determine auto-sort category subfolder for a single received file.
+fn sort_category_for_filename(filename: &str) -> &'static str {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "svg" => "Images",
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" | "m4v" | "3gp" => "Videos",
+        "apk" | "apks" | "xapk" => "APKs",
+        _ => "Files",
+    }
+}
+
+/// Resolve duplicate file path based on user's duplicate_policy ("auto_rename" vs "overwrite").
+fn resolve_dest_path(base_dir: &Path, filename: &str, duplicate_policy: &str) -> PathBuf {
+    let candidate = base_dir.join(filename);
+    if duplicate_policy == "overwrite" || !candidate.exists() {
+        return candidate;
+    }
+    let stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename);
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e))
+        .unwrap_or_default();
+    for i in 1..10_000 {
+        let next = base_dir.join(format!("{} ({}){}", stem, i, ext));
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
+fn compute_speed_eta(start: Instant, done: u64, total: u64) -> (u64, Option<u64>) {
+    let elapsed = start.elapsed().as_secs_f64();
+    if elapsed < 0.05 || done == 0 {
+        return (0, None);
+    }
+    let bps = (done as f64 / elapsed) as u64;
+    let eta = if bps > 0 && total > done {
+        Some((total - done) / bps)
+    } else {
+        Some(0)
+    };
+    (bps, eta)
+}
+
 fn collect_folder_files(
     root: &Path,
     current: &Path,
@@ -159,16 +208,67 @@ async fn handle_incoming_drop(
     }
     let header: DropHeader = serde_json::from_str(header_line.trim())?;
 
+    // Handle Text / Link Clipboard Drop (small, instant, no disk write needed)
+    if header.kind == "text" {
+        if header.require_ack {
+            let ack_json = serde_json::to_string(&DropAck { accepted: true })?;
+            let _ = write_half
+                .write_all(format!("{}\n", ack_json).as_bytes())
+                .await;
+            let _ = write_half.flush().await;
+        }
+        let max_len = header.size.min(256 * 1024) as usize;
+        let mut text_buf = vec![0u8; max_len];
+        let mut read_total = 0usize;
+        while read_total < max_len {
+            let rn = reader.read(&mut text_buf[read_total..]).await?;
+            if rn == 0 {
+                break;
+            }
+            read_total += rn;
+        }
+        let text = String::from_utf8_lossy(&text_buf[..read_total]).to_string();
+        let preview: String = text.chars().take(60).collect();
+        let item = FileTransferProgress {
+            transfer_id: header.transfer_id,
+            filename: if preview.is_empty() {
+                "Text Clip".to_string()
+            } else {
+                preview
+            },
+            is_folder: false,
+            is_text: true,
+            text_content: Some(text),
+            files_transferred: 1,
+            total_files: 1,
+            peer_name: header.sender_name,
+            peer_ip,
+            direction: "receive".to_string(),
+            bytes_transferred: read_total as u64,
+            total_bytes: read_total as u64,
+            speed_bps: 0,
+            eta_secs: Some(0),
+            status: "completed".to_string(),
+            saved_path: None,
+        };
+        upsert_transfer(&state, &app, item).await;
+        return Ok(());
+    }
+
     let safe_root = sanitize_leaf_name(&header.filename, "received_drop");
     let is_folder = header.kind == "folder";
-    let dest_root = drops_directory().join(&safe_root);
+    let settings = state.inner.read().await.settings.clone();
+    let base_drops_dir = state.effective_drops_dir().await;
 
-    // Check if sender IP is temporarily auto-accepted (e.g. "Allow & Trust 5 min")
-    let auto_accepted = {
-        let now = Utc::now().timestamp();
-        let mut map = state.auto_accept_ips.lock().await;
-        map.retain(|_, exp| *exp > now);
-        map.contains_key(&peer_ip)
+    // Receive Policy evaluation
+    let auto_accepted = match settings.receive_policy.as_str() {
+        "auto_all" => true,
+        _ => {
+            let now = Utc::now().timestamp();
+            let mut map = state.auto_accept_ips.lock().await;
+            map.retain(|_, exp| *exp > now);
+            map.contains_key(&peer_ip)
+        }
     };
 
     let accepted = if auto_accepted {
@@ -229,6 +329,8 @@ async fn handle_incoming_drop(
             transfer_id: header.transfer_id.clone(),
             filename: safe_root,
             is_folder,
+            is_text: false,
+            text_content: None,
             files_transferred: 0,
             total_files: header.file_count.max(1),
             peer_name: header.sender_name,
@@ -236,6 +338,8 @@ async fn handle_incoming_drop(
             direction: "receive".to_string(),
             bytes_transferred: 0,
             total_bytes: header.size,
+            speed_bps: 0,
+            eta_secs: None,
             status: "rejected".to_string(),
             saved_path: None,
         };
@@ -243,10 +347,32 @@ async fn handle_incoming_drop(
         return Ok(());
     }
 
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    state
+        .cancel_flags
+        .lock()
+        .await
+        .insert(header.transfer_id.clone(), cancel_flag.clone());
+
+    let dest_root = if !is_folder {
+        let target_dir = if settings.auto_sort_subfolders {
+            let sub = base_drops_dir.join(sort_category_for_filename(&safe_root));
+            let _ = std::fs::create_dir_all(&sub);
+            sub
+        } else {
+            base_drops_dir.clone()
+        };
+        resolve_dest_path(&target_dir, &safe_root, &settings.duplicate_policy)
+    } else {
+        base_drops_dir.join(&safe_root)
+    };
+
     let mut progress = FileTransferProgress {
         transfer_id: header.transfer_id.clone(),
         filename: safe_root.clone(),
         is_folder,
+        is_text: false,
+        text_content: None,
         files_transferred: 0,
         total_files: header.file_count.max(1),
         peer_name: header.sender_name.clone(),
@@ -254,6 +380,8 @@ async fn handle_incoming_drop(
         direction: "receive".to_string(),
         bytes_transferred: 0,
         total_bytes: header.size,
+        speed_bps: 0,
+        eta_secs: None,
         status: "transferring".to_string(),
         saved_path: Some(dest_root.to_string_lossy().to_string()),
     };
@@ -261,10 +389,17 @@ async fn handle_incoming_drop(
 
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut received_total: u64 = 0;
+    let started_at = Instant::now();
+    let mut last_ui = Instant::now();
+    let mut was_cancelled = false;
 
     if !is_folder {
         let mut file = File::create(&dest_root).await?;
         while received_total < header.size {
+            if cancel_flag.load(Ordering::Relaxed) {
+                was_cancelled = true;
+                break;
+            }
             let to_read = ((header.size - received_total) as usize).min(buf.len());
             let read_n = reader.read(&mut buf[..to_read]).await?;
             if read_n == 0 {
@@ -273,17 +408,25 @@ async fn handle_incoming_drop(
             file.write_all(&buf[..read_n]).await?;
             received_total += read_n as u64;
             progress.bytes_transferred = received_total;
-            if received_total % (2 * 1024 * 1024) < (CHUNK_SIZE as u64)
-                || received_total >= header.size
-            {
+            if last_ui.elapsed() >= Duration::from_millis(200) || received_total >= header.size {
+                let (bps, eta) = compute_speed_eta(started_at, received_total, header.size);
+                progress.speed_bps = bps;
+                progress.eta_secs = eta;
                 upsert_transfer(&state, &app, progress.clone()).await;
+                last_ui = Instant::now();
             }
         }
         file.flush().await?;
-        progress.files_transferred = 1;
+        if !was_cancelled {
+            progress.files_transferred = 1;
+        }
     } else {
         tokio::fs::create_dir_all(&dest_root).await?;
-        for idx in 0..header.file_count {
+        'outer: for idx in 0..header.file_count {
+            if cancel_flag.load(Ordering::Relaxed) {
+                was_cancelled = true;
+                break;
+            }
             let mut entry_line = String::new();
             let en = reader.read_line(&mut entry_line).await?;
             if en == 0 {
@@ -298,28 +441,45 @@ async fn handle_incoming_drop(
             let mut file = File::create(&target).await?;
             let mut file_rem = entry.size;
             while file_rem > 0 {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    was_cancelled = true;
+                    break 'outer;
+                }
                 let to_read = (file_rem as usize).min(buf.len());
                 let read_n = reader.read(&mut buf[..to_read]).await?;
                 if read_n == 0 {
-                    break;
+                    break 'outer;
                 }
                 file.write_all(&buf[..read_n]).await?;
                 file_rem -= read_n as u64;
                 received_total += read_n as u64;
                 progress.bytes_transferred = received_total;
-                if received_total % (2 * 1024 * 1024) < (CHUNK_SIZE as u64) {
+                if last_ui.elapsed() >= Duration::from_millis(200) {
+                    let (bps, eta) = compute_speed_eta(started_at, received_total, header.size);
+                    progress.speed_bps = bps;
+                    progress.eta_secs = eta;
                     upsert_transfer(&state, &app, progress.clone()).await;
+                    last_ui = Instant::now();
                 }
             }
             file.flush().await?;
             progress.files_transferred = idx + 1;
             if (idx + 1) % 5 == 0 || idx + 1 == header.file_count {
+                let (bps, eta) = compute_speed_eta(started_at, received_total, header.size);
+                progress.speed_bps = bps;
+                progress.eta_secs = eta;
                 upsert_transfer(&state, &app, progress.clone()).await;
             }
         }
     }
 
-    progress.status = if received_total >= header.size {
+    state.cancel_flags.lock().await.remove(&header.transfer_id);
+
+    progress.speed_bps = 0;
+    progress.eta_secs = Some(0);
+    progress.status = if was_cancelled {
+        "cancelled".to_string()
+    } else if received_total >= header.size {
         "completed".to_string()
     } else {
         "incomplete".to_string()
@@ -328,8 +488,67 @@ async fn handle_incoming_drop(
     Ok(())
 }
 
+/// Send a short text / URL clipboard snippet directly over LAN TCP to a peer.
+pub async fn send_text_to_peer(
+    state: AppState,
+    app: AppHandle,
+    peer_ip: String,
+    peer_name: String,
+    text: String,
+) -> Result<FileTransferProgress> {
+    let clean = text.trim().to_string();
+    if clean.is_empty() {
+        anyhow::bail!("Text message cannot be empty.");
+    }
+    let bytes = clean.as_bytes();
+    let total_bytes = bytes.len() as u64;
+    let sender_name = state.inner.read().await.username.clone();
+    let transfer_id = Uuid::new_v4().to_string();
+    let preview: String = clean.chars().take(60).collect();
+
+    let mut stream = TcpStream::connect(format!("{}:{}", peer_ip.trim(), FILE_DROP_PORT)).await?;
+    let _ = stream.set_nodelay(true);
+
+    let header = DropHeader {
+        transfer_id: transfer_id.clone(),
+        kind: "text".to_string(),
+        filename: preview.clone(),
+        size: total_bytes,
+        file_count: 1,
+        sender_name,
+        require_ack: false,
+    };
+    let header_json = serde_json::to_string(&header)?;
+    stream
+        .write_all(format!("{}\n", header_json).as_bytes())
+        .await?;
+    stream.write_all(bytes).await?;
+    stream.flush().await?;
+
+    let item = FileTransferProgress {
+        transfer_id,
+        filename: preview,
+        is_folder: false,
+        is_text: true,
+        text_content: Some(clean),
+        files_transferred: 1,
+        total_files: 1,
+        peer_name,
+        peer_ip,
+        direction: "send".to_string(),
+        bytes_transferred: total_bytes,
+        total_bytes,
+        speed_bps: 0,
+        eta_secs: Some(0),
+        status: "completed".to_string(),
+        saved_path: None,
+    };
+    upsert_transfer(&state, &app, item.clone()).await;
+    Ok(item)
+}
+
 /// Send either a single file OR an entire folder (recursively, without zipping!)
-/// directly over LAN TCP to a peer, waiting for receiver confirmation first.
+/// directly over LAN TCP to a peer, with live speed/ETA and cancel support.
 pub async fn send_path_to_peer(
     state: AppState,
     app: AppHandle,
@@ -368,10 +587,19 @@ pub async fn send_path_to_peer(
         anyhow::bail!("Selected folder is empty.");
     }
 
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    state
+        .cancel_flags
+        .lock()
+        .await
+        .insert(transfer_id.clone(), cancel_flag.clone());
+
     let mut progress = FileTransferProgress {
         transfer_id: transfer_id.clone(),
         filename: root_name.clone(),
         is_folder,
+        is_text: false,
+        text_content: None,
         files_transferred: 0,
         total_files,
         peer_name: peer_name.clone(),
@@ -379,6 +607,8 @@ pub async fn send_path_to_peer(
         direction: "send".to_string(),
         bytes_transferred: 0,
         total_bytes,
+        speed_bps: 0,
+        eta_secs: None,
         status: "connecting".to_string(),
         saved_path: None,
     };
@@ -389,7 +619,7 @@ pub async fn send_path_to_peer(
     let (read_half, mut write_half) = stream.into_split();
 
     let header = DropHeader {
-        transfer_id,
+        transfer_id: transfer_id.clone(),
         kind: if is_folder {
             "folder".to_string()
         } else {
@@ -407,13 +637,17 @@ pub async fn send_path_to_peer(
         .await?;
     write_half.flush().await?;
 
-    // Wait for receiver Allow / Reject confirmation
     progress.status = "waiting_approval".to_string();
     upsert_transfer(&state, &app, progress.clone()).await;
 
     let mut ack_reader = BufReader::new(read_half);
     let mut ack_line = String::new();
-    let ack_ok = match tokio::time::timeout(Duration::from_secs(65), ack_reader.read_line(&mut ack_line)).await {
+    let ack_ok = match tokio::time::timeout(
+        Duration::from_secs(65),
+        ack_reader.read_line(&mut ack_line),
+    )
+    .await
+    {
         Ok(Ok(n)) if n > 0 => serde_json::from_str::<DropAck>(ack_line.trim())
             .map(|a| a.accepted)
             .unwrap_or(false),
@@ -421,6 +655,7 @@ pub async fn send_path_to_peer(
     };
 
     if !ack_ok {
+        state.cancel_flags.lock().await.remove(&transfer_id);
         progress.status = "rejected".to_string();
         upsert_transfer(&state, &app, progress.clone()).await;
         anyhow::bail!("Transfer rejected or timed out on {}", peer_name);
@@ -431,10 +666,17 @@ pub async fn send_path_to_peer(
 
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut sent_total: u64 = 0;
+    let started_at = Instant::now();
+    let mut last_ui = Instant::now();
+    let mut was_cancelled = false;
 
     if !is_folder {
         let mut file = File::open(&path).await?;
         loop {
+            if cancel_flag.load(Ordering::Relaxed) {
+                was_cancelled = true;
+                break;
+            }
             let n = file.read(&mut buf).await?;
             if n == 0 {
                 break;
@@ -442,13 +684,23 @@ pub async fn send_path_to_peer(
             write_half.write_all(&buf[..n]).await?;
             sent_total += n as u64;
             progress.bytes_transferred = sent_total;
-            if sent_total % (2 * 1024 * 1024) < (CHUNK_SIZE as u64) || sent_total >= total_bytes {
+            if last_ui.elapsed() >= Duration::from_millis(200) || sent_total >= total_bytes {
+                let (bps, eta) = compute_speed_eta(started_at, sent_total, total_bytes);
+                progress.speed_bps = bps;
+                progress.eta_secs = eta;
                 upsert_transfer(&state, &app, progress.clone()).await;
+                last_ui = Instant::now();
             }
         }
-        progress.files_transferred = 1;
+        if !was_cancelled {
+            progress.files_transferred = 1;
+        }
     } else {
-        for (idx, (abs_path, rel_path, fsize)) in files_list.iter().enumerate() {
+        'outer: for (idx, (abs_path, rel_path, fsize)) in files_list.iter().enumerate() {
+            if cancel_flag.load(Ordering::Relaxed) {
+                was_cancelled = true;
+                break;
+            }
             let entry_hdr = FolderEntryHeader {
                 rel_path: rel_path.clone(),
                 size: *fsize,
@@ -460,6 +712,10 @@ pub async fn send_path_to_peer(
 
             let mut file = File::open(abs_path).await?;
             loop {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    was_cancelled = true;
+                    break 'outer;
+                }
                 let n = file.read(&mut buf).await?;
                 if n == 0 {
                     break;
@@ -467,19 +723,34 @@ pub async fn send_path_to_peer(
                 write_half.write_all(&buf[..n]).await?;
                 sent_total += n as u64;
                 progress.bytes_transferred = sent_total;
-                if sent_total % (2 * 1024 * 1024) < (CHUNK_SIZE as u64) {
+                if last_ui.elapsed() >= Duration::from_millis(200) {
+                    let (bps, eta) = compute_speed_eta(started_at, sent_total, total_bytes);
+                    progress.speed_bps = bps;
+                    progress.eta_secs = eta;
                     upsert_transfer(&state, &app, progress.clone()).await;
+                    last_ui = Instant::now();
                 }
             }
             progress.files_transferred = (idx + 1) as u64;
             if (idx + 1) % 5 == 0 || (idx + 1) as u64 == total_files {
+                let (bps, eta) = compute_speed_eta(started_at, sent_total, total_bytes);
+                progress.speed_bps = bps;
+                progress.eta_secs = eta;
                 upsert_transfer(&state, &app, progress.clone()).await;
             }
         }
     }
 
-    write_half.flush().await?;
-    progress.status = "completed".to_string();
+    state.cancel_flags.lock().await.remove(&transfer_id);
+
+    let _ = write_half.flush().await;
+    progress.speed_bps = 0;
+    progress.eta_secs = Some(0);
+    progress.status = if was_cancelled {
+        "cancelled".to_string()
+    } else {
+        "completed".to_string()
+    };
     upsert_transfer(&state, &app, progress.clone()).await;
     Ok(progress)
 }
@@ -495,8 +766,8 @@ async fn upsert_transfer(state: &AppState, app: &AppHandle, item: FileTransferPr
             *existing = item.clone();
         } else {
             s.transfers.insert(0, item.clone());
-            if s.transfers.len() > 40 {
-                s.transfers.truncate(40);
+            if s.transfers.len() > 60 {
+                s.transfers.truncate(60);
             }
         }
     }

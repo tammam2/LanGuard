@@ -1,4 +1,4 @@
-use crate::file_drop::{drops_directory, send_path_to_peer};
+use crate::file_drop::{send_path_to_peer, send_text_to_peer};
 use crate::lan_discovery::{refresh_lobby_now, send_discovery_beacon_once};
 use crate::lan_fixer::{
     apply_local_policy, apply_local_policy_now, auto_fix_lan_issues, get_current_ssid,
@@ -7,8 +7,10 @@ use crate::lan_fixer::{
 use crate::models::*;
 use crate::offline_hotspot::{start_offline_hotspot, stop_offline_hotspot};
 use crate::profiles::save_profiles;
+use crate::settings::save_settings;
 use crate::state::AppState;
 use chrono::Utc;
+use std::sync::atomic::Ordering;
 use tauri::{AppHandle, State};
 use uuid::Uuid;
 
@@ -53,8 +55,50 @@ pub async fn set_username(state: State<'_, AppState>, username: String) -> Resul
     if clean.is_empty() {
         return Err("Username cannot be empty.".to_string());
     }
-    state.inner.write().await.username = clean;
+    let updated_settings = {
+        let mut s = state.inner.write().await;
+        s.username = clean.clone();
+        s.settings.device_name = clean;
+        s.settings.clone()
+    };
+    save_settings(&updated_settings).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn update_settings(
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<AppSnapshot, String> {
+    let mut clean = settings;
+    clean.device_name = clean.device_name.trim().to_string();
+    if clean.device_name.is_empty() {
+        return Err("Device name cannot be empty.".to_string());
+    }
+    if let Some(ref f) = clean.receive_folder {
+        if f.trim().is_empty() {
+            clean.receive_folder = None;
+        }
+    }
+    save_settings(&clean).map_err(|e| e.to_string())?;
+    {
+        let mut s = state.inner.write().await;
+        s.username = clean.device_name.clone();
+        s.settings = clean;
+    }
+    send_discovery_beacon_once(&state).await;
+    Ok(state.snapshot().await)
+}
+
+#[tauri::command]
+pub async fn reset_receive_folder(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    let updated = {
+        let mut s = state.inner.write().await;
+        s.settings.receive_folder = None;
+        s.settings.clone()
+    };
+    save_settings(&updated).map_err(|e| e.to_string())?;
+    Ok(state.snapshot().await)
 }
 
 #[tauri::command]
@@ -242,7 +286,7 @@ pub async fn pick_file(
 
 #[tauri::command]
 pub async fn pick_folder(title: Option<String>) -> Result<Option<String>, String> {
-    let dlg_title = title.unwrap_or_else(|| "Select Folder (Game / Mod Pack) to Send".to_string());
+    let dlg_title = title.unwrap_or_else(|| "Select Folder".to_string());
     let picked = tokio::task::spawn_blocking(move || {
         rfd::FileDialog::new()
             .set_title(&dlg_title)
@@ -265,6 +309,41 @@ pub async fn send_file(
     send_path_to_peer(state.inner().clone(), app, peer_ip, peer_name, file_path)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn send_text(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    peer_ip: String,
+    peer_name: String,
+    text: String,
+) -> Result<FileTransferProgress, String> {
+    send_text_to_peer(state.inner().clone(), app, peer_ip, peer_name, text)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn cancel_transfer(
+    state: State<'_, AppState>,
+    transfer_id: String,
+) -> Result<(), String> {
+    if let Some(flag) = state.cancel_flags.lock().await.get(&transfer_id) {
+        flag.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn clear_transfer_history(
+    state: State<'_, AppState>,
+) -> Result<Vec<FileTransferProgress>, String> {
+    let mut s = state.inner.write().await;
+    s.transfers.retain(|t| {
+        t.status == "transferring" || t.status == "connecting" || t.status == "waiting_approval"
+    });
+    Ok(s.transfers.clone())
 }
 
 #[tauri::command]
@@ -305,8 +384,8 @@ pub async fn get_transfers(state: State<'_, AppState>) -> Result<Vec<FileTransfe
 }
 
 #[tauri::command]
-pub async fn open_drops_folder() -> Result<String, String> {
-    let dir = drops_directory();
+pub async fn open_drops_folder(state: State<'_, AppState>) -> Result<String, String> {
+    let dir = state.effective_drops_dir().await;
     #[cfg(windows)]
     {
         let _ = std::process::Command::new("explorer").arg(&dir).spawn();

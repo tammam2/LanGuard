@@ -2,7 +2,6 @@ package com.languard.drop
 
 import android.content.Context
 import android.net.wifi.WifiManager
-import android.os.Build
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,7 +24,8 @@ import java.util.concurrent.ConcurrentHashMap
 
 class LanDiscoveryEngine(
     private val context: Context,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val deviceNameProvider: () -> String
 ) {
     companion object {
         const val DISCOVERY_PORT = 45454
@@ -33,7 +33,6 @@ class LanDiscoveryEngine(
     }
 
     val peerId: String = UUID.randomUUID().toString()
-    var deviceName: String = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
 
     private val _localIp = MutableStateFlow("Detecting...")
     val localIp: StateFlow<String> = _localIp.asStateFlow()
@@ -229,12 +228,12 @@ class LanDiscoveryEngine(
         val info = detectLanInterface()
         val payload = JSONObject().apply {
             put("peer_id", peerId)
-            put("username", deviceName)
+            put("username", deviceNameProvider())
             put("hostname", "Android")
             put("local_ip", info.ip)
             put("data_blocked", false)
             put("active_games", JSONArray())
-            put("version", "1.3.0")
+            put("version", "1.4.0")
         }.toString().toByteArray(Charsets.UTF_8)
 
         try {

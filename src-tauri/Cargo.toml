@@ -1,6 +1,6 @@
 [package]
 name = "languard"
-version = "1.3.0"
+version = "1.4.0"
 description = "LanGuard — Zero-Leak LAN Gaming Control Center for Windows"
 authors = ["LanGuard"]
 edition = "2021"

@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AppSettings,
   AppSnapshot,
   FileTransferProgress,
   GameProfile,
@@ -13,6 +14,9 @@ export const api = {
   selectAdapter: (interfaceIndex: number) =>
     invoke<AppSnapshot>("select_adapter", { interfaceIndex }),
   setUsername: (username: string) => invoke<void>("set_username", { username }),
+  updateSettings: (settings: AppSettings) =>
+    invoke<AppSnapshot>("update_settings", { settings }),
+  resetReceiveFolder: () => invoke<AppSnapshot>("reset_receive_folder"),
   setLocalDataBlock: (enabled: boolean) =>
     invoke<AppSnapshot>("set_local_data_block", { enabled }),
   triggerLocalAuthPeek: (durationSecs: number, appPath?: string | null) =>
@@ -43,6 +47,12 @@ export const api = {
     }),
   sendFile: (peerIp: string, peerName: string, filePath: string) =>
     invoke<FileTransferProgress>("send_file", { peerIp, peerName, filePath }),
+  sendText: (peerIp: string, peerName: string, text: string) =>
+    invoke<FileTransferProgress>("send_text", { peerIp, peerName, text }),
+  cancelTransfer: (transferId: string) =>
+    invoke<void>("cancel_transfer", { transferId }),
+  clearTransferHistory: () =>
+    invoke<FileTransferProgress[]>("clear_transfer_history"),
   respondIncomingTransfer: (
     transferId: string,
     accept: boolean,

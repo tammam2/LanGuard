@@ -8,6 +8,14 @@ export type InternetPolicy =
       until_unix?: number | null;
     };
 
+export interface AppSettings {
+  device_name: string;
+  receive_folder?: string | null;
+  receive_policy: "always_ask" | "auto_trusted" | "auto_all" | string;
+  duplicate_policy: "auto_rename" | "overwrite" | string;
+  auto_sort_subfolders: boolean;
+}
+
 export interface ActiveGameServer {
   game_name: string;
   ip: string;
@@ -86,6 +94,8 @@ export interface FileTransferProgress {
   transfer_id: string;
   filename: string;
   is_folder: boolean;
+  is_text: boolean;
+  text_content?: string | null;
   files_transferred: number;
   total_files: number;
   peer_name: string;
@@ -93,6 +103,8 @@ export interface FileTransferProgress {
   direction: string;
   bytes_transferred: number;
   total_bytes: number;
+  speed_bps: number;
+  eta_secs?: number | null;
   status: string;
   saved_path?: string | null;
 }
@@ -132,4 +144,6 @@ export interface AppSnapshot {
   traffic: TrafficStats;
   hotspot: HotspotStatus;
   pending_incoming: PendingIncomingTransfer[];
+  settings: AppSettings;
+  effective_drops_folder: string;
 }
