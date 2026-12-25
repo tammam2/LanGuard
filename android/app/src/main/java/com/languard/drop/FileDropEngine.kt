@@ -209,7 +209,7 @@ class FileDropEngine(
             try {
                 val root = DocumentFile.fromTreeUri(context, Uri.parse(customUriStr))
                 if (root != null && root.canWrite()) {
-                    var targetDir = root
+                    var targetDir: DocumentFile = root
                     if (!subFolder.isNullOrBlank()) {
                         for (part in subFolder.split('/').filter { it.isNotBlank() }) {
                             val existing = targetDir.findFile(part)
