@@ -137,6 +137,8 @@ pub struct FileTransferProgress {
     #[serde(default)]
     pub paused: bool,
     #[serde(default)]
+    pub peer_paused: bool,
+    #[serde(default)]
     pub can_retry: bool,
     #[serde(default)]
     pub source_paths: Vec<String>,

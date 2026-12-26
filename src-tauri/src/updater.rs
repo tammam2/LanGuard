@@ -42,7 +42,7 @@ fn parse_semver(v: &str) -> (u64, u64, u64) {
 }
 
 /// Extract version `X.Y.Z` directly from a filename like
-/// `LanGuard-Windows-v2.0.1-Setup.exe` or `LanGuard-Windows-v2.0.1.exe`.
+/// `LanGuard-Windows-v2.0.2-Setup.exe` or `LanGuard-Windows-v2.0.2.exe`.
 fn extract_version_from_filename(name: &str) -> Option<String> {
     let lower = name.to_lowercase();
     let idx = lower.find("-v")?;

@@ -253,8 +253,8 @@ function SplashOverlay({ onDone }: { onDone: () => void }) {
   const [exiting, setExiting] = useState(false);
 
   useEffect(() => {
-    const t1 = window.setTimeout(() => setExiting(true), 880);
-    const t2 = window.setTimeout(() => onDone(), 1160);
+    const t1 = window.setTimeout(() => setExiting(true), 1700);
+    const t2 = window.setTimeout(() => onDone(), 2150);
     return () => {
       window.clearTimeout(t1);
       window.clearTimeout(t2);
@@ -263,7 +263,7 @@ function SplashOverlay({ onDone }: { onDone: () => void }) {
 
   return (
     <div
-      className={`fixed inset-0 z-[100] bg-surface-950 flex flex-col items-center justify-center select-none pointer-events-auto transition-all duration-300 ease-out ${
+      className={`fixed inset-0 z-[100] bg-surface-950 flex flex-col items-center justify-center select-none pointer-events-auto transition-all duration-500 ease-out ${
         exiting ? "opacity-0 scale-[1.03]" : "opacity-100 scale-100"
       }`}
     >
@@ -646,10 +646,10 @@ function MainApp() {
       const peerName = snap?.peers.find((p) => p.ip === dropPeerIp)?.username || dropPeerIp;
       if (dropPaths.length === 1) {
         await api.sendFile(dropPeerIp, peerName, dropPaths[0]);
-        notify("Transfer finished!", "ok");
+        notify(`Transfer started — waiting for ${peerName} to accept...`, "info");
       } else {
         await api.sendFiles(dropPeerIp, peerName, dropPaths);
-        notify(`Batch transfer of ${dropPaths.length} items finished!`, "ok");
+        notify(`Batch transfer (${dropPaths.length} items) started — waiting for ${peerName}...`, "info");
       }
       setDropPaths([]);
       api.getTransfers().then(setTransfers);
@@ -789,8 +789,12 @@ function MainApp() {
   // Separate Files vs Texts completely
   const fileTransfers = transfers.filter((t) => !t.is_text);
   const textTransfers = transfers.filter((t) => t.is_text);
-  const receivedFiles = fileTransfers.filter((t) => t.direction === "receive");
-  const sentFiles = fileTransfers.filter((t) => t.direction === "send");
+  const receivedFiles = fileTransfers.filter(
+    (t) => t.direction === "receive" || t.direction === "receiving"
+  );
+  const sentFiles = fileTransfers.filter(
+    (t) => t.direction === "send" || t.direction === "sending"
+  );
 
   const filteredList =
     transferFilter === "text"
@@ -1774,12 +1778,19 @@ function MainApp() {
                   displayEntries.map((entry) => {
                     if (entry.kind === "batch") {
                       const isExpanded = !!expandedBatches[entry.batchKey];
-                      const isRecv = entry.direction === "receive";
+                      const isRecv = entry.direction === "receive" || entry.direction === "receiving";
                       const totalBytes = entry.items.reduce((acc, x) => acc + x.total_bytes, 0);
                       const doneBytes = entry.items.reduce((acc, x) => acc + x.bytes_transferred, 0);
                       const completedCount = entry.items.filter((x) => x.status === "completed").length;
                       const activeItem = entry.items.find(
-                        (x) => x.status === "transferring" || x.status === "connecting" || x.status === "waiting_approval"
+                        (x) =>
+                          x.status === "transferring" ||
+                          x.status === "sending" ||
+                          x.status === "receiving" ||
+                          x.status === "paused" ||
+                          x.status === "connecting" ||
+                          x.status === "waiting_approval" ||
+                          x.status.startsWith("waiting")
                       );
                       const pct = totalBytes > 0 ? Math.min(100, Math.round((doneBytes / totalBytes) * 100)) : 100;
                       const countLabel = Math.max(entry.items.length, entry.totalExpected);
@@ -1871,8 +1882,12 @@ function MainApp() {
                                     : 0;
                                 const childActive =
                                   child.status === "transferring" ||
+                                  child.status === "sending" ||
+                                  child.status === "receiving" ||
+                                  child.status === "paused" ||
                                   child.status === "connecting" ||
-                                  child.status === "waiting_approval";
+                                  child.status === "waiting_approval" ||
+                                  child.status.startsWith("waiting");
                                 return (
                                   <div
                                     key={child.transfer_id}
@@ -1920,28 +1935,33 @@ function MainApp() {
                         : t.status === "completed"
                         ? 100
                         : 0;
-                    const isRecv = t.direction === "receive";
+                    const isRecv = t.direction === "receive" || t.direction === "receiving";
                     const isPaused = Boolean(t.paused || t.status === "paused");
-                    const isActive =
+                    const isPeerPaused = Boolean(t.peer_paused && !isPaused);
+                    const isWaiting =
+                      t.status === "waiting_approval" || t.status.startsWith("waiting");
+                    const isTransferringNow =
                       t.status === "transferring" ||
                       t.status === "sending" ||
-                      t.status === "receiving" ||
+                      t.status === "receiving";
+                    const isActive =
+                      isTransferringNow ||
                       t.status === "paused" ||
                       t.status === "connecting" ||
-                      t.status === "waiting_approval";
+                      isWaiting;
                     const canRetry = Boolean(t.can_retry && (t.direction === "sending" || t.direction === "send"));
                     const statusColor =
-                      t.status === "rejected" || t.status === "incomplete" || t.status === "failed"
+                      t.status === "rejected" || t.status === "incomplete" || t.status === "failed" || t.status.startsWith("failed")
                         ? "text-rose-400"
-                        : t.status === "cancelled"
+                        : t.status === "cancelled" || isPaused || isPeerPaused
                         ? "text-amber-400"
-                        : t.status === "waiting_approval"
+                        : isWaiting
                         ? "text-amber-300"
                         : "text-emerald-400";
                     const barColor =
-                      t.status === "rejected" || t.status === "failed"
+                      t.status === "rejected" || t.status === "failed" || t.status.startsWith("failed")
                         ? "bg-rose-500"
-                        : t.status === "cancelled"
+                        : t.status === "cancelled" || isPaused || isPeerPaused
                         ? "bg-amber-500"
                         : "bg-emerald-500";
                     const etaLabel = formatEta(t.eta_secs);
@@ -1975,7 +1995,7 @@ function MainApp() {
                             )}
                           </span>
                           <div className="flex items-center gap-2 shrink-0">
-                            {t.status === "transferring" && t.speed_bps > 0 && (
+                            {isTransferringNow && !isPeerPaused && t.speed_bps > 0 && (
                               <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono text-[11px]">
                                 {formatBytesPerSec(t.speed_bps)}
                                 {etaLabel ? ` • ${etaLabel}` : ""}
@@ -1993,18 +2013,24 @@ function MainApp() {
                             )}
                             {isActive && (
                               <>
-                                <button
-                                  onClick={async () => {
-                                    const paused = await api.togglePauseTransfer(t.transfer_id).catch(() => false);
-                                    notify(paused ? "Transfer paused." : "Transfer resumed.", "info");
-                                    refreshAll();
-                                  }}
-                                  title={isPaused ? "Resume transfer" : "Pause transfer"}
-                                  className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/40 text-amber-300 text-[11px] font-semibold flex items-center gap-1"
-                                >
-                                  {isPaused ? <Play className="w-3 h-3" /> : <Pause className="w-3 h-3" />}
-                                  {isPaused ? "Resume" : "Pause"}
-                                </button>
+                                {isPeerPaused ? (
+                                  <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[11px] font-semibold">
+                                    Paused by peer
+                                  </span>
+                                ) : !isWaiting ? (
+                                  <button
+                                    onClick={async () => {
+                                      const paused = await api.togglePauseTransfer(t.transfer_id).catch(() => false);
+                                      notify(paused ? "Transfer paused." : "Transfer resumed.", "info");
+                                      refreshAll();
+                                    }}
+                                    title={isPaused ? "Resume transfer" : "Pause transfer"}
+                                    className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/40 text-amber-300 text-[11px] font-semibold flex items-center gap-1"
+                                  >
+                                    {isPaused ? <Play className="w-3 h-3" /> : <Pause className="w-3 h-3" />}
+                                    {isPaused ? "Resume" : "Pause"}
+                                  </button>
+                                ) : null}
                                 <button
                                   onClick={() => handleCancelTransfer(t.transfer_id)}
                                   title="Cancel transfer"
@@ -2082,7 +2108,7 @@ function MainApp() {
                             <span className="font-mono text-slate-500">({t.peer_ip})</span>
                           </span>
                           <span className={`uppercase font-semibold ${statusColor}`}>
-                            {t.status.replace("_", " ")}
+                            {isPeerPaused ? "PAUSED BY PEER" : t.status.replace(/_/g, " ")}
                           </span>
                         </div>
                       </div>
@@ -2352,7 +2378,7 @@ function MainApp() {
                   <div className="text-xs text-slate-400 mt-0.5">
                     {snap?.update?.error
                       ? snap.update.error
-                      : snap?.update?.status_msg ?? "Current version: v2.0.1"}
+                      : snap?.update?.status_msg ?? "Current version: v2.0.2"}
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -2380,7 +2406,7 @@ function MainApp() {
               </div>
 
               <div className="pt-2 text-center text-[11px] text-slate-500/70 select-none">
-                LanGuard v2.0.1 • by Tammam Jahjah
+                LanGuard v2.0.2 • by Tammam Jahjah
               </div>
             </div>
           )}
@@ -2407,9 +2433,9 @@ function MainApp() {
           </span>
         </div>
         <div className="flex items-center gap-3 text-slate-400">
-          <span className="text-emerald-400">● Dead-Man&apos;s Switch: Armed</span>
+          <span className="text-emerald-400">● Safety Switch: Active</span>
           <span className="text-slate-500/70 select-none">by Tammam Jahjah</span>
-          <span>v2.0.1</span>
+          <span>v2.0.2</span>
         </div>
       </footer>
 

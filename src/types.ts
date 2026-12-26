@@ -114,6 +114,7 @@ export interface FileTransferProgress {
   status: string;
   saved_path?: string | null;
   paused?: boolean;
+  peer_paused?: boolean;
   can_retry?: boolean;
   sha256_verified?: boolean | null;
 }

@@ -2006,17 +2006,19 @@ private fun TransferCard(
         else -> Emerald
     }
 
-    val statusColor = when (item.status) {
-        "failed", "rejected" -> Rose
-        "cancelled", "waiting_approval" -> Amber
+    val isPeerPaused = item.peerPaused && !item.paused
+    val statusColor = when {
+        item.status == "failed" || item.status == "rejected" -> Rose
+        item.status == "cancelled" || item.status == "waiting_approval" || item.status == "paused" || isPeerPaused -> Amber
         else -> Emerald
     }
-    val statusText = when (item.status) {
-        "waiting_approval" -> "Waiting..."
-        "rejected" -> "Rejected"
-        "cancelled" -> "Cancelled"
-        "paused" -> "Paused"
-        "failed" -> "Failed"
+    val statusText = when {
+        isPeerPaused -> "Peer Paused"
+        item.status == "waiting_approval" -> "Waiting..."
+        item.status == "rejected" -> "Rejected"
+        item.status == "cancelled" -> "Cancelled"
+        item.status == "paused" -> "Paused"
+        item.status == "failed" -> "Failed"
         else -> "${(pct * 100).toInt()}%"
     }
 
@@ -2192,17 +2194,32 @@ private fun TransferCard(
                     )
                 }
                 if (item.status == "transferring" || item.status == "paused") {
-                    OutlinedButton(
-                        onClick = { onTogglePause(item.transferId) },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.height(28.dp).padding(end = 4.dp)
-                    ) {
+                    if (isPeerPaused) {
                         Text(
-                            if (item.paused || item.status == "paused") "Resume" else "Pause",
+                            text = "Paused by peer",
                             color = Amber,
                             fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .padding(end = 6.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Amber.copy(alpha = 0.14f))
+                                .border(1.dp, Amber.copy(alpha = 0.35f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
                         )
+                    } else {
+                        OutlinedButton(
+                            onClick = { onTogglePause(item.transferId) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.height(28.dp).padding(end = 4.dp)
+                        ) {
+                            Text(
+                                if (item.paused || item.status == "paused") "Resume" else "Pause",
+                                color = Amber,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
                 if (item.canRetry && !isRecv && item.sourceUri != null) {

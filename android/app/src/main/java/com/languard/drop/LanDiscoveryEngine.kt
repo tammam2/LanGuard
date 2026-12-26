@@ -34,6 +34,8 @@ class LanDiscoveryEngine(
 
     val peerId: String = UUID.randomUUID().toString()
 
+    var onTransferControl: ((transferId: String, action: String) -> Unit)? = null
+
     private val _localIp = MutableStateFlow("Detecting...")
     val localIp: StateFlow<String> = _localIp.asStateFlow()
 
@@ -112,6 +114,14 @@ class LanDiscoveryEngine(
                     val senderIp = pkt.address.hostAddress ?: continue
                     try {
                         val obj = JSONObject(text)
+                        if (obj.optString("kind", "") == "xfer_ctrl") {
+                            val tid = obj.optString("transfer_id", "")
+                            val act = obj.optString("action", "")
+                            if (tid.isNotEmpty() && act.isNotEmpty()) {
+                                onTransferControl?.invoke(tid, act)
+                            }
+                            continue
+                        }
                         val remoteId = obj.optString("peer_id", "")
                         if (remoteId.isEmpty() || remoteId == peerId) continue
                         val username = obj.optString("username", senderIp)
@@ -214,6 +224,26 @@ class LanDiscoveryEngine(
         }
     }
 
+    fun sendTransferControl(peerIp: String, transferId: String, action: String) {
+        if (peerIp.isBlank()) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                val payload = JSONObject().apply {
+                    put("kind", "xfer_ctrl")
+                    put("transfer_id", transferId)
+                    put("action", action)
+                }.toString().toByteArray(Charsets.UTF_8)
+                val addr = InetAddress.getByName(peerIp.trim())
+                DatagramSocket().use { sock ->
+                    sock.send(DatagramPacket(payload, payload.size, addr, DISCOVERY_PORT))
+                    delay(15)
+                    sock.send(DatagramPacket(payload, payload.size, addr, DISCOVERY_PORT))
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun refreshNow() {
         scope.launch(Dispatchers.IO) {
             detectLanInterface()
@@ -233,7 +263,7 @@ class LanDiscoveryEngine(
             put("local_ip", info.ip)
             put("data_blocked", false)
             put("active_games", JSONArray())
-            put("version", "1.7.0")
+            put("version", APP_VERSION)
         }.toString().toByteArray(Charsets.UTF_8)
 
         try {

@@ -144,6 +144,22 @@ pub async fn cancel_transfer(state: &AppState, transfer_id: &str) {
     if let Some(flag) = state.cancel_flags.lock().await.get(transfer_id) {
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    if let Some(pflag) = state.pause_flags.lock().await.get(transfer_id) {
+        pflag.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    let peer_ip = {
+        let s = state.inner.read().await;
+        s.transfers
+            .iter()
+            .find(|t| t.transfer_id == transfer_id)
+            .map(|t| t.peer_ip.clone())
+    };
+    if let Some(ip) = peer_ip {
+        let tid = transfer_id.to_string();
+        tokio::spawn(async move {
+            lan_discovery::send_transfer_control(&ip, &tid, "cancel").await;
+        });
+    }
     state.emit_ui(UiEvent::StateChanged);
 }
 

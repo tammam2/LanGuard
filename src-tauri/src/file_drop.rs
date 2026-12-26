@@ -238,12 +238,53 @@ async fn cleanup_transfer_controls(state: &AppState, transfer_id: &str) {
     state.pause_flags.lock().await.remove(transfer_id);
 }
 
+async fn wait_until_cancelled(cancel_flag: &AtomicBool) {
+    while !cancel_flag.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+}
+
+/// Handle a UDP transfer control signal ("pause" | "resume" | "cancel") sent by the remote peer.
+/// Note: "pause" sets read-only `peer_paused` so this device displays "Paused by peer" without allowing Resume.
+pub async fn handle_peer_control(state: &AppState, transfer_id: &str, action: &str) {
+    match action {
+        "pause" => {
+            let mut s = state.inner.write().await;
+            if let Some(t) = s.transfers.iter_mut().find(|t| t.transfer_id == transfer_id) {
+                t.peer_paused = true;
+                t.speed_bps = 0;
+                t.eta_secs = None;
+            }
+            drop(s);
+            state.emit_ui(UiEvent::StateChanged);
+        }
+        "resume" => {
+            let mut s = state.inner.write().await;
+            if let Some(t) = s.transfers.iter_mut().find(|t| t.transfer_id == transfer_id) {
+                t.peer_paused = false;
+            }
+            drop(s);
+            state.emit_ui(UiEvent::StateChanged);
+        }
+        "cancel" => {
+            if let Some(flag) = state.cancel_flags.lock().await.get(transfer_id) {
+                flag.store(true, Ordering::Relaxed);
+            }
+            if let Some(pflag) = state.pause_flags.lock().await.get(transfer_id) {
+                pflag.store(false, Ordering::Relaxed);
+            }
+            state.emit_ui(UiEvent::StateChanged);
+        }
+        _ => {}
+    }
+}
+
 pub async fn toggle_pause_transfer(state: &AppState, transfer_id: &str) -> bool {
     let flag = state.pause_flags.lock().await.get(transfer_id).cloned();
     if let Some(f) = flag {
         let now_paused = !f.load(Ordering::Relaxed);
         f.store(now_paused, Ordering::Relaxed);
-        {
+        let peer_ip = {
             let mut s = state.inner.write().await;
             if let Some(t) = s.transfers.iter_mut().find(|t| t.transfer_id == transfer_id) {
                 t.paused = now_paused;
@@ -258,7 +299,17 @@ pub async fn toggle_pause_transfer(state: &AppState, transfer_id: &str) -> bool 
                         "receiving".to_string()
                     };
                 }
+                Some(t.peer_ip.clone())
+            } else {
+                None
             }
+        };
+        if let Some(ip) = peer_ip {
+            let tid = transfer_id.to_string();
+            let act = if now_paused { "pause" } else { "resume" };
+            tokio::spawn(async move {
+                crate::lan_discovery::send_transfer_control(&ip, &tid, act).await;
+            });
         }
         state.emit_ui(UiEvent::StateChanged);
         return now_paused;
@@ -290,7 +341,7 @@ async fn wait_if_paused(
             drop(s);
             state.emit_ui(UiEvent::StateChanged);
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
     }
     if marked {
         let mut s = state.inner.write().await;
@@ -487,6 +538,7 @@ async fn handle_incoming_drop(
             status: "completed".to_string(),
             saved_path: None,
             paused: false,
+            peer_paused: false,
             can_retry: false,
             source_paths: Vec::new(),
             sha256_verified: None,
@@ -531,6 +583,7 @@ async fn handle_incoming_drop(
             status: "receiving".to_string(),
             saved_path: None,
             paused: false,
+            peer_paused: false,
             can_retry: false,
             source_paths: Vec::new(),
             sha256_verified: None,
@@ -557,11 +610,35 @@ async fn handle_incoming_drop(
             }
 
             let to_read = (remaining as usize).min(buf.len());
-            match reader.read(&mut buf[..to_read]).await {
-                Ok(0) => {
-                    // Sender disconnected mid-transfer — keep .lgpart for resume!
+            let read_res = tokio::select! {
+                _ = wait_until_cancelled(&cancel_flag) => {
                     let _ = out_file.flush().await;
-                    progress.status = "interrupted (ready to resume)".to_string();
+                    drop(out_file);
+                    let _ = std::fs::remove_file(&part_path);
+                    progress.status = "cancelled".to_string();
+                    progress.paused = false;
+                    progress.peer_paused = false;
+                    progress.speed_bps = 0;
+                    progress.eta_secs = None;
+                    upsert_transfer(&state, progress).await;
+                    cleanup_transfer_controls(&state, &header.transfer_id).await;
+                    return Ok(());
+                }
+                r = reader.read(&mut buf[..to_read]) => r,
+            };
+            match read_res {
+                Ok(0) => {
+                    let _ = out_file.flush().await;
+                    drop(out_file);
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        let _ = std::fs::remove_file(&part_path);
+                        progress.status = "cancelled".to_string();
+                    } else {
+                        // Sender disconnected unexpectedly — keep .lgpart for resume!
+                        progress.status = "interrupted (ready to resume)".to_string();
+                    }
+                    progress.paused = false;
+                    progress.peer_paused = false;
                     progress.speed_bps = 0;
                     progress.eta_secs = None;
                     upsert_transfer(&state, progress).await;
@@ -584,7 +661,15 @@ async fn handle_incoming_drop(
                 }
                 Err(e) => {
                     let _ = out_file.flush().await;
-                    progress.status = format!("failed: {} (partial kept)", e);
+                    drop(out_file);
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        let _ = std::fs::remove_file(&part_path);
+                        progress.status = "cancelled".to_string();
+                    } else {
+                        progress.status = format!("failed: {} (partial kept)", e);
+                    }
+                    progress.paused = false;
+                    progress.peer_paused = false;
                     progress.speed_bps = 0;
                     progress.eta_secs = None;
                     upsert_transfer(&state, progress).await;
@@ -630,9 +715,14 @@ async fn handle_incoming_drop(
         progress.eta_secs = Some(0);
         progress.status = "completed".to_string();
         progress.paused = false;
+        progress.peer_paused = false;
         progress.saved_path = Some(final_path.to_string_lossy().to_string());
         progress.sha256_verified = verified;
         upsert_transfer(&state, progress).await;
+        state.emit_ui(UiEvent::Toast {
+            message: format!("Received {}", safe_name),
+            is_error: false,
+        });
         cleanup_transfer_controls(&state, &header.transfer_id).await;
         return Ok(());
     }
@@ -665,6 +755,7 @@ async fn handle_incoming_drop(
         status: "receiving".to_string(),
         saved_path: Some(folder_dest.to_string_lossy().to_string()),
         paused: false,
+        peer_paused: false,
         can_retry: false,
         source_paths: Vec::new(),
         sha256_verified: None,
@@ -677,9 +768,29 @@ async fn handle_incoming_drop(
 
     for _ in 0..header.file_count {
         let mut entry_line = String::new();
-        let en = reader.read_line(&mut entry_line).await?;
+        let en = tokio::select! {
+            _ = wait_until_cancelled(&cancel_flag) => {
+                let _ = std::fs::remove_dir_all(&folder_dest);
+                progress.status = "cancelled".to_string();
+                progress.paused = false;
+                progress.peer_paused = false;
+                progress.speed_bps = 0;
+                progress.eta_secs = None;
+                upsert_transfer(&state, progress).await;
+                cleanup_transfer_controls(&state, &header.transfer_id).await;
+                return Ok(());
+            }
+            r = reader.read_line(&mut entry_line) => r?,
+        };
         if en == 0 {
-            progress.status = "interrupted".to_string();
+            if cancel_flag.load(Ordering::Relaxed) {
+                let _ = std::fs::remove_dir_all(&folder_dest);
+                progress.status = "cancelled".to_string();
+            } else {
+                progress.status = "interrupted".to_string();
+            }
+            progress.paused = false;
+            progress.peer_paused = false;
             progress.speed_bps = 0;
             upsert_transfer(&state, progress).await;
             cleanup_transfer_controls(&state, &header.transfer_id).await;
@@ -697,17 +808,43 @@ async fn handle_incoming_drop(
         while rem > 0 {
             if wait_if_paused(&state, &header.transfer_id, &pause_flag, &cancel_flag).await {
                 drop(out_file);
+                let _ = std::fs::remove_dir_all(&folder_dest);
                 progress.status = "cancelled".to_string();
                 progress.paused = false;
+                progress.peer_paused = false;
                 progress.speed_bps = 0;
+                progress.eta_secs = None;
                 upsert_transfer(&state, progress).await;
                 cleanup_transfer_controls(&state, &header.transfer_id).await;
                 return Ok(());
             }
             let to_read = (rem as usize).min(buf.len());
-            match reader.read(&mut buf[..to_read]).await {
+            let read_res = tokio::select! {
+                _ = wait_until_cancelled(&cancel_flag) => {
+                    drop(out_file);
+                    let _ = std::fs::remove_dir_all(&folder_dest);
+                    progress.status = "cancelled".to_string();
+                    progress.paused = false;
+                    progress.peer_paused = false;
+                    progress.speed_bps = 0;
+                    progress.eta_secs = None;
+                    upsert_transfer(&state, progress).await;
+                    cleanup_transfer_controls(&state, &header.transfer_id).await;
+                    return Ok(());
+                }
+                r = reader.read(&mut buf[..to_read]) => r,
+            };
+            match read_res {
                 Ok(0) => {
-                    progress.status = "interrupted".to_string();
+                    drop(out_file);
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        let _ = std::fs::remove_dir_all(&folder_dest);
+                        progress.status = "cancelled".to_string();
+                    } else {
+                        progress.status = "interrupted".to_string();
+                    }
+                    progress.paused = false;
+                    progress.peer_paused = false;
                     progress.speed_bps = 0;
                     upsert_transfer(&state, progress).await;
                     cleanup_transfer_controls(&state, &header.transfer_id).await;
@@ -729,7 +866,15 @@ async fn handle_incoming_drop(
                     }
                 }
                 Err(e) => {
-                    progress.status = format!("failed: {}", e);
+                    drop(out_file);
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        let _ = std::fs::remove_dir_all(&folder_dest);
+                        progress.status = "cancelled".to_string();
+                    } else {
+                        progress.status = format!("failed: {}", e);
+                    }
+                    progress.paused = false;
+                    progress.peer_paused = false;
                     progress.speed_bps = 0;
                     upsert_transfer(&state, progress).await;
                     cleanup_transfer_controls(&state, &header.transfer_id).await;
@@ -747,7 +892,12 @@ async fn handle_incoming_drop(
     progress.eta_secs = Some(0);
     progress.status = "completed".to_string();
     progress.paused = false;
+    progress.peer_paused = false;
     upsert_transfer(&state, progress).await;
+    state.emit_ui(UiEvent::Toast {
+        message: format!("Received folder {}", safe_name),
+        is_error: false,
+    });
     cleanup_transfer_controls(&state, &header.transfer_id).await;
     Ok(())
 }
@@ -787,6 +937,7 @@ pub async fn send_text_to_peer(
         status: "sending".to_string(),
         saved_path: None,
         paused: false,
+        peer_paused: false,
         can_retry: false,
         source_paths: Vec::new(),
         sha256_verified: None,
@@ -964,12 +1115,13 @@ async fn send_path_internal(
         speed_bps: 0,
         eta_secs: None,
         status: if is_retry {
-            "reconnecting & hashing...".to_string()
+            "connecting".to_string()
         } else {
-            "waiting for approval...".to_string()
+            "waiting_approval".to_string()
         },
         saved_path: Some(path_str.clone()),
         paused: false,
+        peer_paused: false,
         can_retry: false,
         source_paths: vec![path_str.clone()],
         sha256_verified: None,
@@ -1033,15 +1185,28 @@ async fn send_path_internal(
     let _ = write_half.flush().await;
 
     let mut ack_line = String::new();
-    let ack = match tokio::time::timeout(Duration::from_secs(95), reader.read_line(&mut ack_line)).await {
-        Ok(Ok(n)) if n > 0 => serde_json::from_str::<DropAck>(ack_line.trim()).unwrap_or(DropAck {
-            accepted: false,
-            resume_offset: 0,
-        }),
-        _ => DropAck {
-            accepted: false,
-            resume_offset: 0,
-        },
+    let ack = tokio::select! {
+        _ = wait_until_cancelled(&cancel_flag) => {
+            progress.status = "cancelled".to_string();
+            progress.paused = false;
+            progress.peer_paused = false;
+            progress.can_retry = true;
+            upsert_transfer(&state, progress).await;
+            cleanup_transfer_controls(&state, &transfer_id).await;
+            return Ok(());
+        }
+        res = tokio::time::timeout(Duration::from_secs(95), reader.read_line(&mut ack_line)) => {
+            match res {
+                Ok(Ok(n)) if n > 0 => serde_json::from_str::<DropAck>(ack_line.trim()).unwrap_or(DropAck {
+                    accepted: false,
+                    resume_offset: 0,
+                }),
+                _ => DropAck {
+                    accepted: false,
+                    resume_offset: 0,
+                },
+            }
+        }
     };
 
     if !ack.accepted {
@@ -1084,15 +1249,34 @@ async fn send_path_internal(
             if n == 0 {
                 break;
             }
-            if let Err(e) = write_half.write_all(&buf[..n]).await {
-                progress.status = format!("failed: {} (click Retry to resume)", e);
+            let write_res = tokio::select! {
+                _ = wait_until_cancelled(&cancel_flag) => {
+                    progress.status = "cancelled".to_string();
+                    progress.paused = false;
+                    progress.peer_paused = false;
+                    progress.can_retry = true;
+                    progress.speed_bps = 0;
+                    progress.eta_secs = None;
+                    upsert_transfer(&state, progress).await;
+                    cleanup_transfer_controls(&state, &transfer_id).await;
+                    return Ok(());
+                }
+                r = write_half.write_all(&buf[..n]) => r,
+            };
+            if let Err(e) = write_res {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    progress.status = "cancelled".to_string();
+                } else {
+                    progress.status = format!("failed: {} (click Retry to resume)", e);
+                }
                 progress.can_retry = true;
                 progress.paused = false;
+                progress.peer_paused = false;
                 progress.speed_bps = 0;
                 progress.eta_secs = None;
                 upsert_transfer(&state, progress).await;
                 cleanup_transfer_controls(&state, &transfer_id).await;
-                return Err(e.into());
+                return Ok(());
             }
             sent += n as u64;
             session_sent += n as u64;
@@ -1113,9 +1297,14 @@ async fn send_path_internal(
         progress.eta_secs = Some(0);
         progress.status = "completed".to_string();
         progress.paused = false;
+        progress.peer_paused = false;
         progress.can_retry = false;
         progress.sha256_verified = Some(true);
         upsert_transfer(&state, progress).await;
+        state.emit_ui(UiEvent::Toast {
+            message: format!("Sent {}", filename),
+            is_error: false,
+        });
         cleanup_transfer_controls(&state, &transfer_id).await;
         return Ok(());
     }
@@ -1153,13 +1342,33 @@ async fn send_path_internal(
             if n == 0 {
                 break;
             }
-            if let Err(e) = write_half.write_all(&buf[..n]).await {
-                progress.status = format!("failed: {}", e);
+            let write_res = tokio::select! {
+                _ = wait_until_cancelled(&cancel_flag) => {
+                    progress.status = "cancelled".to_string();
+                    progress.paused = false;
+                    progress.peer_paused = false;
+                    progress.can_retry = true;
+                    progress.speed_bps = 0;
+                    progress.eta_secs = None;
+                    upsert_transfer(&state, progress).await;
+                    cleanup_transfer_controls(&state, &transfer_id).await;
+                    return Ok(());
+                }
+                r = write_half.write_all(&buf[..n]) => r,
+            };
+            if let Err(e) = write_res {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    progress.status = "cancelled".to_string();
+                } else {
+                    progress.status = format!("failed: {}", e);
+                }
                 progress.can_retry = true;
+                progress.paused = false;
+                progress.peer_paused = false;
                 progress.speed_bps = 0;
                 upsert_transfer(&state, progress).await;
                 cleanup_transfer_controls(&state, &transfer_id).await;
-                return Err(e.into());
+                return Ok(());
             }
             sent_total += n as u64;
             if last_emit.elapsed() >= Duration::from_millis(120) {
@@ -1182,13 +1391,18 @@ async fn send_path_internal(
     progress.eta_secs = Some(0);
     progress.status = "completed".to_string();
     progress.paused = false;
+    progress.peer_paused = false;
     progress.can_retry = false;
     upsert_transfer(&state, progress).await;
+    state.emit_ui(UiEvent::Toast {
+        message: format!("Sent folder {}", filename),
+        is_error: false,
+    });
     cleanup_transfer_controls(&state, &transfer_id).await;
     Ok(())
 }
 
-async fn upsert_transfer(state: &AppState, item: FileTransferProgress) {
+async fn upsert_transfer(state: &AppState, mut item: FileTransferProgress) {
     {
         let mut s = state.inner.write().await;
         if let Some(existing) = s
@@ -1196,6 +1410,15 @@ async fn upsert_transfer(state: &AppState, item: FileTransferProgress) {
             .iter_mut()
             .find(|t| t.transfer_id == item.transfer_id)
         {
+            let is_active = matches!(
+                item.status.as_str(),
+                "sending" | "receiving" | "paused" | "transferring"
+            );
+            if is_active {
+                item.peer_paused = existing.peer_paused;
+            } else {
+                item.peer_paused = false;
+            }
             *existing = item;
         } else {
             s.transfers.insert(0, item);

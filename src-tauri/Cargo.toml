@@ -1,6 +1,6 @@
 [package]
 name = "languard"
-version = "2.0.1"
+version = "2.0.2"
 description = "LanGuard"
 authors = ["Tammam Jahjah"]
 edition = "2021"

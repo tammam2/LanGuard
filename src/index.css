@@ -32,30 +32,30 @@ body {
 }
 
 @keyframes lgSplashIcon {
-  0% { opacity: 0; transform: scale(0.84); }
+  0% { opacity: 0; transform: scale(0.82); }
   100% { opacity: 1; transform: scale(1); }
 }
 
 @keyframes lgSplashText {
-  0% { opacity: 0; transform: translateY(10px); }
+  0% { opacity: 0; transform: translateY(12px); }
   100% { opacity: 1; transform: translateY(0); }
 }
 
 @keyframes lgSplashCredit {
-  0% { opacity: 0; transform: translateY(8px); }
+  0% { opacity: 0; transform: translateY(10px); }
   100% { opacity: 0.65; transform: translateY(0); }
 }
 
 .lg-splash-icon {
-  animation: lgSplashIcon 380ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: lgSplashIcon 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .lg-splash-title {
   opacity: 0;
-  animation: lgSplashText 340ms cubic-bezier(0.16, 1, 0.3, 1) 110ms forwards;
+  animation: lgSplashText 480ms cubic-bezier(0.16, 1, 0.3, 1) 200ms forwards;
 }
 
 .lg-splash-credit {
   opacity: 0;
-  animation: lgSplashCredit 340ms cubic-bezier(0.16, 1, 0.3, 1) 220ms forwards;
+  animation: lgSplashCredit 480ms cubic-bezier(0.16, 1, 0.3, 1) 380ms forwards;
 }

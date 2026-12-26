@@ -37,6 +37,8 @@ class LanGuardApp : Application() {
         settingsStore = SettingsStore(this)
         discovery = LanDiscoveryEngine(this, appScope) { settingsStore.current.deviceName }
         fileDrop = FileDropEngine(this, appScope, settingsStore)
+        discovery.onTransferControl = { tid, act -> fileDrop.onPeerControl(tid, act) }
+        fileDrop.sendControlCallback = { ip, tid, act -> discovery.sendTransferControl(ip, tid, act) }
         selfShare = SelfShareServer(this, appScope)
     }
 

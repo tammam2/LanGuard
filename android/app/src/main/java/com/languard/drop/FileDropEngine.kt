@@ -66,6 +66,30 @@ class FileDropEngine(
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val pauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
 
+    var sendControlCallback: ((peerIp: String, transferId: String, action: String) -> Unit)? = null
+
+    fun onPeerControl(transferId: String, action: String) {
+        when (action) {
+            "pause" -> {
+                val existing = _transfers.value.firstOrNull { it.transferId == transferId } ?: return
+                upsertTransfer(
+                    existing.copy(
+                        peerPaused = true,
+                        speedBps = 0L,
+                        etaSecs = null
+                    )
+                )
+            }
+            "resume" -> {
+                val existing = _transfers.value.firstOrNull { it.transferId == transferId } ?: return
+                upsertTransfer(existing.copy(peerPaused = false))
+            }
+            "cancel" -> {
+                cancelTransferInternal(transferId, notifyPeer = false)
+            }
+        }
+    }
+
     fun togglePause(transferId: String): Boolean {
         val flag = pauseFlags[transferId] ?: return false
         val nowPaused = !flag.get()
@@ -79,6 +103,11 @@ class FileDropEngine(
                     speedBps = if (nowPaused) 0L else existing.speedBps,
                     etaSecs = if (nowPaused) null else existing.etaSecs
                 )
+            )
+            sendControlCallback?.invoke(
+                existing.peerIp,
+                transferId,
+                if (nowPaused) "pause" else "resume"
             )
         }
         return nowPaused
@@ -183,9 +212,25 @@ class FileDropEngine(
     }
 
     fun cancelTransfer(transferId: String) {
+        cancelTransferInternal(transferId, notifyPeer = true)
+    }
+
+    private fun cancelTransferInternal(transferId: String, notifyPeer: Boolean) {
         cancelFlags[transferId]?.set(true)
+        pauseFlags[transferId]?.set(false)
+        if (notifyPeer) {
+            val peerIp = _transfers.value.firstOrNull { it.transferId == transferId }?.peerIp
+            if (!peerIp.isNullOrBlank()) {
+                sendControlCallback?.invoke(peerIp, transferId, "cancel")
+            }
+        }
         try {
             activeSockets[transferId]?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            val pf = partFileFor(transferId)
+            if (pf.exists()) pf.delete()
         } catch (_: Exception) {
         }
     }
@@ -200,7 +245,16 @@ class FileDropEngine(
         val current = _transfers.value.toMutableList()
         val idx = current.indexOfFirst { it.transferId == item.transferId }
         if (idx >= 0) {
-            current[idx] = item
+            val existing = current[idx]
+            val active = item.status == "transferring" || item.status == "paused"
+            val merged = if (active && !item.peerPaused && existing.peerPaused && item.speedBps == 0L) {
+                item.copy(peerPaused = true)
+            } else if (!active) {
+                item.copy(peerPaused = false)
+            } else {
+                item
+            }
+            current[idx] = merged
         } else {
             current.add(0, item)
             if (current.size > 150) {
@@ -556,7 +610,7 @@ class FileDropEngine(
                     var rem = (totalSize - resumeOffset).coerceAtLeast(0L)
                     while (rem > 0) {
                         while (pauseFlag.get() && !cancelFlag.get()) {
-                            Thread.sleep(150)
+                            Thread.sleep(60)
                         }
                         if (cancelFlag.get()) break
                         val toRead = minOf(rem, buf.size.toLong()).toInt()
@@ -692,9 +746,12 @@ class FileDropEngine(
                 upsertTransfer(item)
             }
         } catch (e: Exception) {
+            if (cancelFlag.get()) {
+                try { partFileFor(transferId).delete() } catch (_: Exception) {}
+            }
             progress?.let {
                 if (cancelFlag.get()) {
-                    upsertTransfer(it.copy(status = "cancelled", speedBps = 0, etaSecs = null))
+                    upsertTransfer(it.copy(status = "cancelled", paused = false, peerPaused = false, speedBps = 0, etaSecs = null))
                 } else {
                     upsertTransfer(
                         it.copy(
@@ -946,7 +1003,7 @@ class FileDropEngine(
                     }
                     while (true) {
                         while (pauseFlag.get() && !cancelFlag.get()) {
-                            Thread.sleep(150)
+                            Thread.sleep(60)
                         }
                         if (cancelFlag.get()) break
                         val n = stream.read(buf)

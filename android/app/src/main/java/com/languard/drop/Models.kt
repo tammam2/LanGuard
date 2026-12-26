@@ -2,7 +2,7 @@ package com.languard.drop
 
 import android.net.Uri
 
-const val APP_VERSION = "2.0.1"
+const val APP_VERSION = "2.0.2"
 
 data class PeerDevice(
     val peerId: String,
@@ -46,6 +46,7 @@ data class TransferItem(
     val savedUri: Uri? = null,
     val errorMessage: String? = null,
     val paused: Boolean = false,
+    val peerPaused: Boolean = false,
     val canRetry: Boolean = false,
     val sourceUri: Uri? = null,
     val sha256Verified: Boolean? = null

@@ -31,17 +31,44 @@ struct PingPacket {
     sent_ms: i64,
 }
 
-const KNOWN_GAME_PORTS: &[(&str, u16, &str)] = &[
-    ("Minecraft Java", 25565, "TCP"),
-    ("Terraria", 7777, "TCP"),
-    ("Source / CS2 / GMod", 27015, "TCP"),
-    ("Stardew Valley", 24642, "TCP"),
-    ("Factorio", 34197, "TCP"),
-    ("Valheim", 2456, "TCP"),
-    ("Project Zomboid", 16261, "TCP"),
-    ("Minecraft Bedrock", 19132, "UDP"),
-    ("Unreal / Satisfactory", 7777, "UDP"),
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TransferControlPacket {
+    pub kind: String,        // "xfer_ctrl"
+    pub transfer_id: String,
+    pub action: String,      // "pause" | "resume" | "cancel"
+}
+
+const KNOWN_GAME_PORTS: &[(&str, u16, &str, &[&str])] = &[
+    ("Minecraft Java", 25565, "TCP", &["java", "javaw", "minecraft"]),
+    ("Terraria", 7777, "TCP", &["terraria"]),
+    ("Source / CS2 / GMod", 27015, "TCP", &["cs2", "csgo", "hl2", "gmod", "srcds"]),
+    ("Stardew Valley", 24642, "TCP", &["stardew"]),
+    ("Factorio", 34197, "TCP", &["factorio"]),
+    ("Valheim", 2456, "TCP", &["valheim"]),
+    ("Project Zomboid", 16261, "TCP", &["projectzomboid", "zomboid"]),
 ];
+
+/// Send a lightweight UDP transfer control signal ("pause" | "resume" | "cancel") directly to peer_ip:45454.
+pub async fn send_transfer_control(peer_ip: &str, transfer_id: &str, action: &str) {
+    let Ok(parsed_ip) = peer_ip.trim().parse::<Ipv4Addr>() else {
+        return;
+    };
+    let pkt = TransferControlPacket {
+        kind: "xfer_ctrl".to_string(),
+        transfer_id: transfer_id.to_string(),
+        action: action.to_string(),
+    };
+    let Ok(payload) = serde_json::to_vec(&pkt) else {
+        return;
+    };
+    let Ok(sock) = create_reusable_udp(Ipv4Addr::UNSPECIFIED, 0) else {
+        return;
+    };
+    let dest = SocketAddr::new(IpAddr::V4(parsed_ip), DISCOVERY_PORT);
+    let _ = sock.send_to(&payload, dest).await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let _ = sock.send_to(&payload, dest).await;
+}
 
 fn create_reusable_udp(bind_ip: Ipv4Addr, port: u16) -> anyhow::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -109,11 +136,29 @@ pub async fn send_discovery_beacon_once(state: &AppState) {
     let _ = sock.send_to(&payload, global_bcast).await;
 }
 
-/// Scan localhost for active LAN game servers.
+/// Scan localhost for active LAN game servers, requiring BOTH a matching running game process
+/// AND its listening TCP port so unrelated apps on common ports (e.g. 7777) never false-positive.
 pub async fn scan_local_games_once(state: &AppState) {
     let local_ip = state.inner.read().await.local_ip.clone();
+    let running_procs: Vec<String> = tokio::task::spawn_blocking(|| {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All);
+        sys.processes()
+            .values()
+            .map(|p| p.name().to_string_lossy().to_lowercase())
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
+
     let mut found = Vec::new();
-    for (name, port, proto) in KNOWN_GAME_PORTS {
+    for (name, port, proto, proc_keywords) in KNOWN_GAME_PORTS {
+        let has_game_proc = running_procs
+            .iter()
+            .any(|pname| proc_keywords.iter().any(|kw| pname.contains(kw)));
+        if !has_game_proc {
+            continue;
+        }
         if *proto == "TCP" {
             let addr = format!("127.0.0.1:{}", port);
             if tokio::time::timeout(Duration::from_millis(100), TcpStream::connect(&addr))
@@ -163,6 +208,17 @@ pub fn spawn_discovery_and_ping(state: AppState) {
             let mut buf = vec![0u8; 8192];
             loop {
                 if let Ok((len, src)) = recv_sock.recv_from(&mut buf).await {
+                    if let Ok(ctrl) = serde_json::from_slice::<TransferControlPacket>(&buf[..len]) {
+                        if ctrl.kind == "xfer_ctrl" {
+                            crate::file_drop::handle_peer_control(
+                                &recv_state,
+                                &ctrl.transfer_id,
+                                &ctrl.action,
+                            )
+                            .await;
+                            continue;
+                        }
+                    }
                     if let Ok(beacon) = serde_json::from_slice::<DiscoveryBeacon>(&buf[..len]) {
                         let mut s = recv_state.inner.write().await;
                         if beacon.peer_id == s.peer_id {

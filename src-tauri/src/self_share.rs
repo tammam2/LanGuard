@@ -149,7 +149,7 @@ async fn handle_http_client(
 <body>
   <div class="card">
     <div class="badge">0 B Internet • Direct LAN Transfer</div>
-    <h1>LanGuard v2.0.1</h1>
+    <h1>LanGuard v2.0.2</h1>
     <p>Download LanGuard (Pure Rust + GPUI) directly from this PC over your local Wi-Fi / LAN.</p>
     <a class="btn" href="/download/LanGuard.exe">Download {exe_name} ({size_mb:.1} MB)</a>
     <div class="meta">Windows PC App • Ready to run</div>
