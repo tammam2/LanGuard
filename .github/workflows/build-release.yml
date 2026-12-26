@@ -1,4 +1,4 @@
-name: Build & Release LanGuard (Windows Pure Rust GPUI + Android)
+name: Build & Release LanGuard
 
 on:
   push:
@@ -24,11 +24,10 @@ jobs:
       - name: Detect changed platforms and version
         id: changes
         run: |
-          VER=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          VER=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
-          # Always build both on v2.0.0 release, manual workflow_dispatch, or single-commit repo
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$VER" = "2.0.0" ] || ! git rev-parse HEAD~1 >/dev/null 2>&1; then
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ! git rev-parse HEAD~1 >/dev/null 2>&1; then
             echo "windows=true" >> "$GITHUB_OUTPUT"
             echo "android=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -40,7 +39,7 @@ jobs:
 
           WIN="false"
           AND="false"
-          if echo "$CHANGED" | grep -Eq '^(src/|Cargo\.toml|Cargo\.lock|build\.rs|app\.manifest|assets/)'; then
+          if echo "$CHANGED" | grep -Eq '^(src/|public/|src-tauri/|package\.json|vite\.config\.ts|tailwind\.config\.js|postcss\.config\.js|tsconfig|index\.html|assets/|installer/)'; then
             WIN="true"
           fi
           if echo "$CHANGED" | grep -Eq '^android/'; then
@@ -75,17 +74,18 @@ jobs:
 
       - name: Prepare APK Asset
         run: |
+          AND_VER=$(grep -m1 'versionName' android/app/build.gradle.kts | sed 's/.*"\(.*\)".*/\1/')
           mkdir -p dist-apk
-          cp android/app/build/outputs/apk/release/app-release.apk "dist-apk/LanGuard-Android-v${{ needs.detect-changes.outputs.version }}.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "dist-apk/LanGuard-Android-v${AND_VER}.apk"
 
-      - name: Upload Android APK to Versioned GitHub Release
+      - name: Upload Android APK to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.detect-changes.outputs.version }}
-          name: LanGuard v${{ needs.detect-changes.outputs.version }} (Windows Pure Rust GPUI + Android)
+          name: LanGuard v${{ needs.detect-changes.outputs.version }}
           make_latest: true
           files: |
-            dist-apk/LanGuard-Android-v${{ needs.detect-changes.outputs.version }}.apk
+            dist-apk/LanGuard-Android-v*.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -97,30 +97,53 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
 
-      - name: Build LanGuard (100% Pure Rust + GPUI)
-        run: cargo build --release
+      - name: Build Frontend (React + Tailwind)
+        run: |
+          npm install
+          npm run build
 
-      - name: Prepare Windows Release Asset
+      - name: Build LanGuard Backend & Binary (100% Rust)
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Windows Setup Installer (NSIS)
         shell: pwsh
         run: |
+          $ver = "${{ needs.detect-changes.outputs.version }}"
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
-          Copy-Item target\release\LanGuard.exe "dist-win\LanGuard.exe"
-          Copy-Item target\release\LanGuard.exe "dist-win\LanGuard-Windows-v${{ needs.detect-changes.outputs.version }}.exe"
+          Copy-Item src-tauri\target\release\LanGuard.exe "dist-win\LanGuard.exe"
+          Copy-Item src-tauri\target\release\LanGuard.exe "dist-win\LanGuard-Windows-v$ver.exe"
 
-      - name: Upload Windows EXE to Versioned GitHub Release
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) {
+            $makensis = "makensis.exe"
+          }
+          & $makensis "/DVERSION=$ver" "/DEXE_PATH=..\src-tauri\target\release\LanGuard.exe" "/DOUT_FILE=..\dist-win\LanGuard-Windows-v$ver-Setup.exe" "installer\languard.nsi"
+          if ($LASTEXITCODE -ne 0) {
+            throw "NSIS installer build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Upload Windows Installer & Portable EXE to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.detect-changes.outputs.version }}
-          name: LanGuard v${{ needs.detect-changes.outputs.version }} (Windows Pure Rust GPUI + Android)
+          name: LanGuard v${{ needs.detect-changes.outputs.version }}
           make_latest: true
           files: |
-            dist-win/LanGuard.exe
+            dist-win/LanGuard-Windows-v${{ needs.detect-changes.outputs.version }}-Setup.exe
             dist-win/LanGuard-Windows-v${{ needs.detect-changes.outputs.version }}.exe
+            dist-win/LanGuard.exe
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,18 +1,23 @@
 [package]
 name = "languard"
-version = "2.0.0"
-description = "LanGuard — 100% Pure Rust + GPUI Zero-Leak LAN Gaming Control Center for Windows"
+version = "2.0.1"
+description = "LanGuard"
 authors = ["Tammam Jahjah"]
 edition = "2021"
+
+[lib]
+name = "languard_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [[bin]]
 name = "LanGuard"
 path = "src/main.rs"
 
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
 [dependencies]
-gpui = "0.3.0"
-gpui_platform = "0.3.0"
-qrcode = { version = "0.14", default-features = false }
+tauri = { version = "2", features = ["tray-icon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -32,6 +37,7 @@ futures-util = "0.3"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_System_Com",
+    "Win32_System_Registry",
     "Win32_System_WinRT",
     "Win32_System_Services",
     "Win32_Networking_WinSock",
@@ -50,11 +56,8 @@ windows = { version = "0.58", features = [
     "Foundation_Collections",
 ] }
 
-[target.'cfg(windows)'.build-dependencies]
-winresource = "0.1"
-
 [profile.release]
 codegen-units = 1
 lto = "thin"
-opt-level = 3
+opt-level = "s"
 strip = true

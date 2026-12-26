@@ -1,22 +1,26 @@
-# LanGuard v2.0.0 — 100% Pure Rust + GPUI
+# LanGuard
 
-Zero-leak LAN gaming control center, LAN connection fixer, offline hotspot host, and high-speed LAN File/Folder/Text Drop for Windows — rewritten from scratch in **100% Pure Rust + GPUI** (no Tauri, no WebView2, no Node.js, no PowerShell) alongside the companion **LanGuard Drop** Android app (`android/`).
+**Zero-Leak LAN Gaming Control Center for Windows 10/11** — built with **Rust + Tauri v2**.
 
-## Highlights in v2.0.0
-- **100% Native Rust + GPUI (`gpui 0.3.0`)**: Direct GPU rendering, flat ~25–45 MB RAM footprint, instant startup, zero WebView2 garbage-collection spikes.
-- **Zero PowerShell Anywhere**:
-  - **LAN Fixer**: Native Win32 (`GetAdaptersAddresses`, `SetIpInterfaceEntry`, `WlanQueryInterface`, `INetworkListManager`, `INetFwPolicy2`/`INetFwRule`).
-  - **Laptop Hotspot**: Native WinRT (`NetworkOperatorTetheringManager` + `WiFiDirectAdvertisementPublisher`) and Win32 Service Control Manager (`icssvc`).
-  - **Zero-Leak Data Blocker**: Native Windows Filtering Platform (WFP) dynamic session with automatic dead-man's switch rollback.
-- **Self-Share Client Firewall Fix**: Automatically opens and cleans up the Windows Defender Firewall inbound rule (`LanGuard-SelfShare-In`, TCP `45458`, all profiles) so nearby devices can open the QR download page even when your PC is a client on someone else's Wi-Fi.
-- **Native GPUI Unfocused Incoming Popup**: Bottom-right always-on-top `WindowKind::PopUp` notification window with `Allow`, `Allow 5m`, and `Reject` when the main window is unfocused or minimized.
-- **Full Wire Compatibility**: Identical UDP `45454`/`45455` and TCP `45457`/`45458` protocols for seamless PC ↔ Android transfers.
+LanGuard brings Radmin-style LAN discovery, live ping, and right-click IP tools to **real local Wi-Fi hotspots and LANs**, while blocking 100% of background internet usage via ephemeral **Windows Filtering Platform (WFP)** dynamic sessions so connected PCs never burn the host's mobile data.
 
-## Build (Windows)
-```cmd
-cargo build --release
-```
-Output binary: `target\release\LanGuard.exe` (embeds Administrator manifest & icon automatically via `build.rs`).
+## Key Features
+- **Ephemeral WFP Data Blocker & Dead-Man's Switch:** Uses `FWPM_SESSION_FLAG_DYNAMIC` to block non-LAN IPv4 & IPv6 traffic while keeping all RFC 1918 LAN subnets, multicast, and broadcast wide open. Automatically vanishes on app exit, crash, or Wi-Fi SSID switch — zero leftover firewall rules.
+- **Host Admin Control Plane:** PIN-protected Host room lets the Host toggle any connected PC between `LAN-Only`, `Timed Peek`, `App-Only`, or `Full Internet`, and approve/deny client access requests in real time.
+- **Smart Auth Detection:** Detects known game launchers (`steam.exe`, `EpicGamesLauncher.exe`, `MinecraftLauncher.exe`, etc.) while blocked and offers one-click 30s App-Only Auth Peeks.
+- **One-Click Ephemeral Game Firewall Unblocker & Per-Game Profiles:** Temporarily allows any game `.exe` over LAN without leaving permanent Windows Firewall clutter.
+- **Auto LAN Connection Fixer:** Switches Public hotspots to Private, sets active Wi-Fi adapter metric to `1` (preventing WSL/VirtualBox/VPN conflicts), checks AP Isolation, and snapshots original settings for automatic restore.
+- **Radmin-Style Lobby:** Zero-config UDP discovery, app-level UDP ping + jitter/loss, Active Game Server Scanner (`Copy IP:Port`), LAN Broadcast Relay, and right-click menu (`Copy IP`, `Ping in CMD`, `Send File / Mod`, `Admin Controls`).
+- **LAN File & Mod Drop:** Direct full-speed TCP file transfer over Wi-Fi (`Downloads\LanGuard Drops`).
+- **Offline PC Hotspot Mode:** Spins up a real WPA2 hotspot on laptops using Windows Wi-Fi Direct Legacy AP with zero internet required.
 
-## Author
-Created by **Tammam Jahjah**.
+## How to Compile on GitHub (No Local Rust Needed)
+1. Create a new repository on GitHub (e.g. `LanGuard`).
+2. Extract `LanGuard.zip` and push all files (including `.github/workflows/build-windows.yml`) to the `main` branch.
+3. Open your repository on GitHub and click the **Actions** tab.
+4. Click **Build LanGuard (Windows)** (it starts automatically on push, or click **Run workflow** manually).
+5. When the build finishes (~5–8 minutes), scroll to **Artifacts** at the bottom of the workflow run and download **`LanGuard-Windows-x64`**, which contains:
+   - `LanGuard.exe` (standalone portable executable)
+   - `LanGuard_1.0.0_x64-setup.exe` (NSIS installer)
+   - `LanGuard_1.0.0_x64_en-US.msi` (MSI installer)
+6. Optional: Push a version tag (`git tag v1.0.0 && git push origin v1.0.0`) to automatically publish a GitHub Release with the installers attached.

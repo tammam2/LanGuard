@@ -2,7 +2,7 @@ package com.languard.drop
 
 import android.net.Uri
 
-const val APP_VERSION = "2.0.0"
+const val APP_VERSION = "2.0.1"
 
 data class PeerDevice(
     val peerId: String,
