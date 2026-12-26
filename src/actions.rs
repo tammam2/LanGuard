@@ -150,7 +150,7 @@ pub async fn cancel_transfer(state: &AppState, transfer_id: &str) {
 pub async fn clear_transfer_history(state: &AppState) {
     let mut s = state.inner.write().await;
     s.transfers
-        .retain(|t| t.status == "sending" || t.status == "receiving" || t.status == "waiting");
+        .retain(|t| t.status == "sending" || t.status == "receiving" || t.status == "paused" || t.status.starts_with("waiting"));
     state.emit_ui(UiEvent::StateChanged);
 }
 

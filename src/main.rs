@@ -38,8 +38,49 @@ fn install_panic_logger() {
     }));
 }
 
+#[cfg(windows)]
+fn ensure_admin_elevation() {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    unsafe {
+        if IsUserAnAdmin().as_bool() {
+            return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let exe_w = HSTRING::from(exe.as_os_str());
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            let args_joined = args.join(" ");
+            let args_w = HSTRING::from(&args_joined);
+            let params = if args_joined.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(args_w.as_ptr())
+            };
+            let h = ShellExecuteW(
+                HWND::default(),
+                w!("runas"),
+                PCWSTR(exe_w.as_ptr()),
+                params,
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            // ShellExecuteW returns > 32 on success
+            if (h.0 as isize) > 32 {
+                std::process::exit(0);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_admin_elevation() {}
+
 fn main() {
     install_panic_logger();
+    ensure_admin_elevation();
 
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()

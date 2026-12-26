@@ -1901,8 +1901,8 @@ impl LanGuardView {
             .iter()
             .filter(|t| match self.transfer_filter {
                 TransferFilter::All => !t.is_text,
-                TransferFilter::Recv => !t.is_text && t.direction == "receive",
-                TransferFilter::Sent => !t.is_text && t.direction == "send",
+                TransferFilter::Recv => !t.is_text && (t.direction == "receiving" || t.direction == "receive"),
+                TransferFilter::Sent => !t.is_text && (t.direction == "sending" || t.direction == "send"),
                 TransferFilter::Texts => t.is_text,
             })
             .collect();
