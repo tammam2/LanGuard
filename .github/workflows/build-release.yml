@@ -110,13 +110,11 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - name: Build Frontend (React + Tailwind)
-        run: |
-          npm install
-          npm run build
+      - name: Install Frontend Dependencies
+        run: npm install
 
-      - name: Build LanGuard Backend & Binary (100% Rust)
-        run: cargo build --release --manifest-path src-tauri/Cargo.toml
+      - name: Build LanGuard Production Binary (Embeds dist/ + 100% Rust)
+        run: npx tauri build --no-bundle
 
       - name: Build Windows Setup Installer (NSIS)
         shell: pwsh
