@@ -340,7 +340,14 @@ function MainApp() {
         "ok"
       );
     } catch (e) {
-      notify(String(e), "warn");
+      const msg = String(e);
+      if (/access|denied|admin|privilege|0x8032/i.test(msg)) {
+        if (window.confirm("Blocking internet data (WFP Firewall) requires Administrator mode. Relaunch LanGuard as Administrator now?")) {
+          api.relaunchAsAdmin().catch((err) => notify(String(err), "warn"));
+          return;
+        }
+      }
+      notify(msg, "warn");
     } finally {
       window.setTimeout(() => setRefreshing(false), 350);
     }
@@ -2198,7 +2205,7 @@ function MainApp() {
               </div>
 
               <div className="pt-2 text-center text-[11px] text-slate-500/70 select-none">
-                LanGuard v1.6.1 • by Tammam Jahjah
+                LanGuard v1.6.2 • by Tammam Jahjah
               </div>
             </div>
           )}
@@ -2228,7 +2235,7 @@ function MainApp() {
         <div className="flex items-center gap-3 text-slate-400">
           <span className="text-emerald-400">● Dead-Man&apos;s Switch: Armed</span>
           <span className="text-slate-500/70 select-none">by Tammam Jahjah</span>
-          <span>v1.6.1</span>
+          <span>v1.6.2</span>
         </div>
       </footer>
 

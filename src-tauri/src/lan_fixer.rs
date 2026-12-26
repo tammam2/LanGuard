@@ -375,6 +375,34 @@ pub async fn run_lan_health_check(state: &AppState) -> Result<LanHealthReport> {
 /// 3. Set physical adapter Interface Metric = 1 (beats Radmin, ProtonVPN, WSL, VirtualBox).
 /// 4. Add temporary Private-LAN firewall allow rules for Inbound Ping (ICMPv4) and LanGuard
 ///    discovery/ping/file-drop ports (fixes one-way 'Request timed out' pings; auto-deleted on exit!).
+
+#[cfg(windows)]
+async fn run_powershell_elevated(script: &str) -> Result<()> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let tmp = std::env::temp_dir().join(format!("languard_fix_{}.ps1", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, script)?;
+    let tmp_str = tmp.to_string_lossy().replace(''', "''");
+    let wrapper = format!(
+        "$p = Start-Process powershell -Verb RunAs -WindowStyle Hidden -PassThru -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{}'; exit $p.ExitCode",
+        tmp_str
+    );
+    let out = tokio::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &wrapper])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .await;
+    let _ = std::fs::remove_file(&tmp);
+    let out = out?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if err.is_empty() {
+            anyhow::bail!("Administrator permission was cancelled or denied.");
+        }
+        anyhow::bail!("Elevated LAN fix failed: {}", err);
+    }
+    Ok(())
+}
+
 pub async fn auto_fix_lan_issues(state: &AppState) -> Result<String> {
     let Some(adapter) = refresh_adapters_in_state(state).await? else {
         anyhow::bail!("No active physical Wi-Fi or Ethernet adapter found.");
@@ -401,11 +429,14 @@ Set-NetIPInterface -InterfaceIndex {idx} -InterfaceMetric 1 -ErrorAction Stop
 Remove-NetFirewallRule -DisplayName 'LanGuard-Temp-*' -ErrorAction SilentlyContinue
 New-NetFirewallRule -DisplayName 'LanGuard-Temp-ICMPv4-In' -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -RemoteAddress LocalSubnet -Action Allow -Profile Any | Out-Null
 New-NetFirewallRule -DisplayName 'LanGuard-Temp-UDP-In' -Direction Inbound -Protocol UDP -LocalPort 45454,45455 -RemoteAddress LocalSubnet -Action Allow -Profile Any | Out-Null
-New-NetFirewallRule -DisplayName 'LanGuard-Temp-FileDrop-In' -Direction Inbound -Protocol TCP -LocalPort 45457 -RemoteAddress LocalSubnet -Action Allow -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName 'LanGuard-Temp-FileDrop-In' -Direction Inbound -Protocol TCP -LocalPort 45457,45458 -RemoteAddress LocalSubnet -Action Allow -Profile Any | Out-Null
 "#,
             idx = adapter.interface_index
         );
-        run_powershell(&script).await?;
+        // Try directly first (if already Admin); if Access Denied, elevate via on-demand UAC prompt
+        if run_powershell(&script).await.is_err() {
+            run_powershell_elevated(&script).await?;
+        }
     }
 
     Ok(format!(

@@ -1401,7 +1401,7 @@ private fun SettingsTabContent(
                     fontSize = 20.sp
                 )
                 Text(
-                    "LanGuard Drop v1.6.1 • Saved permanently on device",
+                    "LanGuard Drop v1.6.2 • Saved permanently on device",
                     color = Color(0xFF94A3B8),
                     fontSize = 12.sp
                 )
