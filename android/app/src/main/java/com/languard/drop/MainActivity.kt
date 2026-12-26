@@ -1,6 +1,9 @@
 package com.languard.drop
 
+import android.Manifest
 import android.app.Activity
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -173,21 +176,33 @@ private fun isHttpUrl(text: String?): Boolean {
 }
 
 class MainActivity : ComponentActivity() {
-    private lateinit var settingsStore: SettingsStore
-    private lateinit var discovery: LanDiscoveryEngine
-    private lateinit var fileDrop: FileDropEngine
-    private lateinit var selfShare: SelfShareServer
+    private val app: LanGuardApp
+        get() = application as LanGuardApp
     private val pendingSharedUris = MutableStateFlow<List<Uri>>(emptyList())
+
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        LanGuardDropService.start(this)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        settingsStore = SettingsStore(this)
-        discovery = LanDiscoveryEngine(this, lifecycleScope) { settingsStore.current.deviceName }
-        fileDrop = FileDropEngine(this, lifecycleScope, settingsStore)
-        selfShare = SelfShareServer(this, lifecycleScope)
-        discovery.start()
-        fileDrop.startServer()
+        app.ensureEnginesStarted()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            LanGuardDropService.start(this)
+        }
+
+        lifecycleScope.launch {
+            app.exitRequested.collect {
+                finishAndRemoveTask()
+            }
+        }
 
         handleShareIntent(intent)
 
@@ -200,10 +215,10 @@ class MainActivity : ComponentActivity() {
                 )
             ) {
                 LanGuardDropScreen(
-                    settingsStore = settingsStore,
-                    discovery = discovery,
-                    fileDrop = fileDrop,
-                    selfShare = selfShare,
+                    settingsStore = app.settingsStore,
+                    discovery = app.discovery,
+                    fileDrop = app.fileDrop,
+                    selfShare = app.selfShare,
                     pendingSharedUrisFlow = pendingSharedUris,
                     onClearShared = { pendingSharedUris.value = emptyList() }
                 )
@@ -244,11 +259,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        app.setForeground(true)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        app.setForeground(false)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
-        discovery.stop()
-        fileDrop.stopServer()
-        selfShare.stop()
+        if (isFinishing) {
+            LanGuardDropService.stopAndExit(this)
+        }
     }
 }
 
@@ -1376,7 +1401,7 @@ private fun SettingsTabContent(
                     fontSize = 20.sp
                 )
                 Text(
-                    "LanGuard Drop v1.5.0 • Saved permanently on device",
+                    "LanGuard Drop v1.6.0 • Saved permanently on device",
                     color = Color(0xFF94A3B8),
                     fontSize = 12.sp
                 )

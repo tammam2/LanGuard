@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::fs::File;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -175,6 +175,60 @@ fn collect_folder_files(
     Ok(())
 }
 
+
+pub fn show_incoming_popup_if_unfocused(app: &AppHandle) {
+    let main_focused = app
+        .get_webview_window("main")
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false);
+    if main_focused {
+        return;
+    }
+
+    if let Some(win) = app.get_webview_window("incoming-notify") {
+        let _ = win.show();
+        return;
+    }
+
+    let popup_w = 390.0_f64;
+    let popup_h = 190.0_f64;
+    let (pos_x, pos_y) = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let scale = m.scale_factor();
+            let sw = m.size().width as f64 / scale;
+            let sh = m.size().height as f64 / scale;
+            ((sw - popup_w - 20.0).max(20.0), (sh - popup_h - 64.0).max(20.0))
+        })
+        .unwrap_or((900.0, 520.0));
+
+    let _ = tauri::WebviewWindowBuilder::new(
+        app,
+        "incoming-notify",
+        tauri::WebviewUrl::App("index.html?mode=notify".into()),
+    )
+    .title("LanGuard Incoming Transfer")
+    .inner_size(popup_w, popup_h)
+    .position(pos_x, pos_y)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .focused(false)
+    .build();
+}
+
+pub async fn close_incoming_popup_if_empty(state: &AppState, app: &AppHandle) {
+    let empty = state.inner.read().await.pending_incoming.is_empty();
+    if empty {
+        if let Some(win) = app.get_webview_window("incoming-notify") {
+            let _ = win.close();
+        }
+    }
+}
+
 pub fn spawn_file_drop_server(state: AppState, app: AppHandle) {
     tokio::spawn(async move {
         let listener = match TcpListener::bind(("0.0.0.0", FILE_DROP_PORT)).await {
@@ -310,6 +364,7 @@ async fn handle_incoming_drop(
             state.inner.write().await.pending_incoming.push(pending.clone());
         }
         let _ = app.emit("incoming-transfer-request", pending);
+        show_incoming_popup_if_unfocused(&app);
 
         let decision = tokio::time::timeout(Duration::from_secs(60), rx)
             .await
@@ -330,6 +385,8 @@ async fn handle_incoming_drop(
                 .pending_incoming
                 .retain(|p| p.transfer_id != header.transfer_id);
         }
+        close_incoming_popup_if_empty(&state, &app).await;
+        let _ = app.emit("incoming-transfer-updated", ());
         if decision {
             if let Some(ref bid) = header.batch_id {
                 state

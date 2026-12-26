@@ -11,6 +11,7 @@ pub mod smart_auth;
 pub mod state;
 pub mod wfp_engine;
 pub mod wfp_ffi;
+pub mod win_drop;
 
 use crate::state::AppState;
 use std::path::PathBuf;
@@ -39,6 +40,9 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let st = app.state::<AppState>().inner().clone();
+
+            // Enable OS drag-and-drop across Windows Admin UIPI immediately on startup
+            win_drop::install_elevated_drop(handle.clone());
 
             tauri::async_runtime::spawn(async move {
                 let _ = lan_fixer::restore_network_snapshot().await;
@@ -90,8 +94,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building LanGuard");
 
-    app.run(move |_app_handle, event| {
+    app.run(move |app_handle, event| {
         if let RunEvent::Exit = event {
+            if let Some(w) = app_handle.get_webview_window("incoming-notify") {
+                let _ = w.close();
+            }
             tauri::async_runtime::block_on(async {
                 cleanup_state.wfp.lock().await.shutdown();
                 let _ = offline_hotspot::stop_offline_hotspot(&cleanup_state).await;

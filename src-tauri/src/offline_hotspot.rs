@@ -2,13 +2,45 @@ use crate::models::HotspotStatus;
 use crate::state::AppState;
 use anyhow::Result;
 
+/// Formats a clean Wi-Fi Direct SSID that Windows strictly accepts.
+/// Windows `WiFiDirectAdvertisementPublisher` REQUIRES LegacySettings.Ssid to start with `DIRECT-XX-`
+/// (2 alphanumeric chars). If you omit that prefix, Windows ignores your SSID and broadcasts a random
+/// garbage name like `DIRECT-a9-DESKTOP-XYZ`.
+fn format_wifi_direct_ssid(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == ' ')
+        .collect();
+    let trimmed = cleaned.trim();
+    let base = if trimmed.is_empty() {
+        "LanGuard"
+    } else {
+        trimmed
+    };
+    let with_prefix = if base.len() >= 10
+        && base.starts_with("DIRECT-")
+        && base.as_bytes().get(9) == Some(&b'-')
+    {
+        base.to_string()
+    } else {
+        let stripped = base
+            .strip_prefix("DIRECT-")
+            .unwrap_or(base)
+            .trim_start_matches('-');
+        format!("DIRECT-LG-{}", if stripped.is_empty() { "LanGuard" } else { stripped })
+    };
+    with_prefix.chars().take(32).collect()
+}
+
 /// Starts a PC Hotspot in one of two modes:
-/// 1. `windows_hotspot` (Recommended when laptop has any network):
+/// 1. `windows_hotspot` (Recommended when laptop has any network profile):
 ///    Uses Windows `NetworkOperatorTetheringManager` with explicit 2.4 GHz / 5 GHz / Auto band
 ///    selection and standard WPA2-PSK (never prompts other Windows laptops for a WPS PIN).
 /// 2. `offline_direct` (Works with ZERO internet):
-///    Uses `WiFiDirectAdvertisementPublisher` Legacy AP with `ListenStateDiscoverability = None`
-///    to suppress WPS PIN prompts on Windows 10/11 laptops.
+///    Uses `WiFiDirectAdvertisementPublisher` Legacy AP with a valid `DIRECT-LG-...` SSID,
+///    an active `WiFiDirectConnectionListener` so clients can authenticate and receive an IP,
+///    and reads back the exact live SSID Windows is broadcasting.
 pub async fn start_offline_hotspot(
     state: &AppState,
     ssid: String,
@@ -36,13 +68,17 @@ pub async fn start_offline_hotspot(
         _ => "auto".to_string(),
     };
 
+    let mut final_ssid = ssid.trim().to_string();
+    let final_pass = password.trim().to_string();
+
     #[cfg(windows)]
     {
+        use tokio::io::{AsyncBufReadExt, BufReader};
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let safe_ssid = ssid.replace('\'', "''");
-        let safe_pass = password.replace('\'', "''");
 
         if chosen_mode == "windows_hotspot" {
+            let safe_ssid = final_ssid.replace('\'', "''");
+            let safe_pass = final_pass.replace('\'', "''");
             let winrt_band = match chosen_band.as_str() {
                 "2.4ghz" => "TwoPointFourGigahertz",
                 "5ghz" => "FiveGigahertz",
@@ -72,9 +108,20 @@ Function AwaitAction($WinRtTask) {{
 
 $profile = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
 if (-not $profile) {{
-  throw 'Windows Mobile Hotspot requires an active network profile (e.g. Wi-Fi or USB tether). Use Offline Wi-Fi Direct mode when completely offline.'
+  $profiles = [Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles()
+  if ($profiles -and $profiles.Count -gt 0) {{
+    $profile = $profiles[0]
+  }}
+}}
+if (-not $profile) {{
+  throw 'Windows Mobile Hotspot requires at least one active network adapter profile. Use Offline Wi-Fi Direct mode when completely disconnected.'
 }}
 $mgr = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($profile)
+try {{
+  if ($mgr.TetheringOperationalState.ToString() -eq 'On') {{
+    Await ($mgr.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]) | Out-Null
+  }}
+}} catch {{}}
 $cfg = $mgr.GetCurrentAccessPointConfiguration()
 $cfg.Ssid = '{ssid}'
 $cfg.Passphrase = '{pass}'
@@ -88,7 +135,8 @@ $res = Await ($mgr.StartTetheringAsync()) ([Windows.Networking.NetworkOperators.
 if ($res.Status.ToString() -ne 'Success') {{
   throw ('Failed to start Windows Hotspot: ' + $res.Status.ToString() + ' ' + $res.AdditionalErrorMessage)
 }}
-Write-Output 'STARTED'
+$liveCfg = $mgr.GetCurrentAccessPointConfiguration()
+Write-Output ('STARTED|' + $liveCfg.Ssid)
 "#,
                 ssid = safe_ssid,
                 pass = safe_pass,
@@ -105,38 +153,112 @@ Write-Output 'STARTED'
                 let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 anyhow::bail!("{}", err);
             }
+            let stdout_str = String::from_utf8_lossy(&out.stdout);
+            for line in stdout_str.lines() {
+                if let Some(live) = line.strip_prefix("STARTED|") {
+                    if !live.trim().is_empty() {
+                        final_ssid = live.trim().to_string();
+                    }
+                }
+            }
         } else {
-            // Offline Wi-Fi Direct Legacy AP with ListenStateDiscoverability = None
-            // so Windows 10/11 client laptops use WPA2-PSK password instead of WPS PIN!
+            // Offline Wi-Fi Direct Legacy AP:
+            // 1. Format SSID with required `DIRECT-LG-` prefix so Windows does NOT overwrite it with random text.
+            // 2. Attach WiFiDirectConnectionListener so incoming clients actually complete WPA2-PSK association.
+            // 3. Wait for Status == Started and return the EXACT live SSID Windows is broadcasting.
+            final_ssid = format_wifi_direct_ssid(&final_ssid);
+            let safe_ssid = final_ssid.replace('\'', "''");
+            let safe_pass = final_pass.replace('\'', "''");
+
             let ps_script = format!(
                 r#"
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
 [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
+[Windows.Devices.WiFiDirect.WiFiDirectConnectionListener, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
+[Windows.Devices.WiFiDirect.WiFiDirectDevice, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
 [Windows.Security.Credentials.PasswordCredential, Windows.Security.Credentials, ContentType=WindowsRuntime] | Out-Null
+
+$listener = New-Object Windows.Devices.WiFiDirect.WiFiDirectConnectionListener
+$connectedDevices = New-Object System.Collections.ArrayList
+Register-ObjectEvent -InputObject $listener -EventName ConnectionRequested -Action {{
+  try {{
+    $req = $EventArgs.GetConnectionRequest()
+    $devId = $req.DeviceInformation.Id
+    $op = [Windows.Devices.WiFiDirect.WiFiDirectDevice]::FromIdAsync($devId)
+    $null = $connectedDevices.Add($op)
+  }} catch {{}}
+}} | Out-Null
 
 $pub = New-Object Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher
 $pub.Advertisement.IsAutonomousGroupOwnerEnabled = $true
-$pub.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::None
+$pub.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::Normal
 $pub.Advertisement.LegacySettings.IsEnabled = $true
 $pub.Advertisement.LegacySettings.Ssid = '{ssid}'
 $cred = New-Object Windows.Security.Credentials.PasswordCredential
 $cred.Password = '{pass}'
 $pub.Advertisement.LegacySettings.Passphrase = $cred
 $pub.Start()
-Write-Output 'STARTED'
-while ($true) {{ Start-Sleep -Seconds 5 }}
+
+$deadline = (Get-Date).AddSeconds(6)
+while ($pub.Status.ToString() -ne 'Started' -and $pub.Status.ToString() -ne 'Aborted' -and (Get-Date) -lt $deadline) {{
+  Start-Sleep -Milliseconds 150
+}}
+if ($pub.Status.ToString() -ne 'Started') {{
+  Write-Output ('FAILED|Wi-Fi Direct AP failed to start (Status=' + $pub.Status.ToString() + '). Make sure Wi-Fi is turned ON on this PC.')
+  exit 1
+}}
+$liveSsid = $pub.Advertisement.LegacySettings.Ssid
+Write-Output ('STARTED|' + $liveSsid)
+[Console]::Out.Flush()
+while ($pub.Status.ToString() -eq 'Started') {{
+  Start-Sleep -Seconds 3
+}}
 "#,
                 ssid = safe_ssid,
                 pass = safe_pass
             );
 
-            let child = tokio::process::Command::new("powershell")
+            let mut child = tokio::process::Command::new("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
                 .creation_flags(CREATE_NO_WINDOW)
                 .kill_on_drop(true)
                 .spawn()?;
+
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("Failed to read Wi-Fi Direct output"))?;
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let read_res = tokio::time::timeout(
+                std::time::Duration::from_secs(9),
+                reader.read_line(&mut line),
+            )
+            .await;
+
+            match read_res {
+                Ok(Ok(n)) if n > 0 => {
+                    let trimmed = line.trim();
+                    if let Some(live) = trimmed.strip_prefix("STARTED|") {
+                        if !live.trim().is_empty() {
+                            final_ssid = live.trim().to_string();
+                        }
+                    } else if let Some(err_msg) = trimmed.strip_prefix("FAILED|") {
+                        let _ = child.kill().await;
+                        anyhow::bail!("{}", err_msg);
+                    }
+                }
+                _ => {
+                    let _ = child.kill().await;
+                    anyhow::bail!(
+                        "Timed out starting Offline Wi-Fi Direct AP. Ensure your Wi-Fi adapter is enabled."
+                    );
+                }
+            }
 
             *state.hotspot_child.lock().await = Some(child);
         }
@@ -144,19 +266,23 @@ while ($true) {{ Start-Sleep -Seconds 5 }}
 
     let message = if chosen_mode == "windows_hotspot" {
         format!(
-            "Windows Mobile Hotspot active ({} band, standard WPA2-PSK — no PIN prompt).",
-            chosen_band.to_uppercase()
+            "Windows Mobile Hotspot active ({} band, standard WPA2-PSK). Connect to '{}' with your password.",
+            chosen_band.to_uppercase(),
+            final_ssid
         )
     } else {
-        "Offline Wi-Fi Direct AP active (WPA2-PSK). If another Windows laptop still shows a PIN box, click 'Connect using a security key instead'.".to_string()
+        format!(
+            "Offline Wi-Fi Direct AP active. Connect phones or PCs to '{}' using the password below (on Windows laptops, click 'Connect using a security key instead' if prompted for PIN).",
+            final_ssid
+        )
     };
 
     let status = HotspotStatus {
         active: true,
         mode: chosen_mode,
         band: chosen_band,
-        ssid,
-        password,
+        ssid: final_ssid,
+        password: final_pass,
         message,
     };
     state.inner.write().await.hotspot = status.clone();
@@ -184,6 +310,10 @@ Function Await($WinRtTask, $ResultType) {
 [Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType=WindowsRuntime] | Out-Null
 [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager, Windows.Networking.NetworkOperators, ContentType=WindowsRuntime] | Out-Null
 $profile = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
+if (-not $profile) {
+  $profiles = [Windows.Networking.Connectivity.NetworkInformation]::GetConnectionProfiles()
+  if ($profiles -and $profiles.Count -gt 0) { $profile = $profiles[0] }
+}
 if ($profile) {
   $mgr = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($profile)
   Await ($mgr.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]) | Out-Null

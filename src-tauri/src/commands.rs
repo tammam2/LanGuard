@@ -12,7 +12,7 @@ use crate::settings::save_settings;
 use crate::state::AppState;
 use chrono::Utc;
 use std::sync::atomic::Ordering;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
 #[tauri::command]
@@ -394,6 +394,7 @@ pub async fn clear_transfer_history(
 #[tauri::command]
 pub async fn respond_incoming_transfer(
     state: State<'_, AppState>,
+    app: AppHandle,
     transfer_id: String,
     accept: bool,
     trust_sender: Option<bool>,
@@ -420,6 +421,8 @@ pub async fn respond_incoming_transfer(
         .await
         .pending_incoming
         .retain(|p| p.transfer_id != transfer_id);
+    crate::file_drop::close_incoming_popup_if_empty(state.inner(), &app).await;
+    let _ = app.emit("incoming-transfer-updated", ());
     Ok(state.snapshot().await)
 }
 
