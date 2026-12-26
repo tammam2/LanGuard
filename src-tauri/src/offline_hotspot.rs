@@ -122,6 +122,7 @@ if (-not $profile) {{
 if (-not $profile) {{
   throw 'Windows Mobile Hotspot requires at least one active network adapter profile. Use Offline Wi-Fi Direct mode when completely disconnected.'
 }}
+try {{ Start-Service -Name 'icssvc' -ErrorAction SilentlyContinue }} catch {{}}
 $mgr = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($profile)
 try {{
   if ($mgr.TetheringOperationalState.ToString() -eq 'On') {{
@@ -178,8 +179,10 @@ Write-Output ('STARTED|' + $liveCfg.Ssid + '|' + $liveCfg.Passphrase)
         } else {
             // Offline Wi-Fi Direct Legacy AP:
             // Clean PowerShell 5.1 WinRT script.
-            // Uses required `DIRECT-LG-` prefix so Windows accepts our exact SSID & password,
-            // verifies Status == Started, and returns the exact live SSID & password.
+            // 1) Releases Windows Mobile Hotspot (StopTetheringAsync + Stop-Service icssvc)
+            //    so the Microsoft Wi-Fi Direct Virtual Adapter is not locked (ResourceInUse).
+            // 2) Runs a 3-tier start (None + custom SSID -> Normal + custom SSID -> Windows default SSID)
+            //    and reads back the EXACT live SSID & password from Windows.
             final_ssid = format_wifi_direct_ssid(&final_ssid);
             let safe_ssid = final_ssid.replace('\'', "''");
             let safe_pass = final_pass.replace('\'', "''");
@@ -197,11 +200,11 @@ try {{
     $netTask.Result
   }}
 
-  # Release the Microsoft Wi-Fi Direct Virtual Adapter if Windows Mobile Hotspot is currently ON
+  # 1. Gracefully stop Windows Mobile Hotspot AND force-stop icssvc if still holding the virtual adapter
+  $releasedHotspot = $false
   try {{
     [Windows.Networking.Connectivity.NetworkInformation, Windows.Networking.Connectivity, ContentType=WindowsRuntime] | Out-Null
     [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager, Windows.Networking.NetworkOperators, ContentType=WindowsRuntime] | Out-Null
-    $stoppedHotspot = $false
     $profList = @()
     $inet = [Windows.Networking.Connectivity.NetworkInformation]::GetInternetConnectionProfile()
     if ($inet) {{ $profList += $inet }}
@@ -212,57 +215,75 @@ try {{
         $mgr = [Windows.Networking.NetworkOperators.NetworkOperatorTetheringManager]::CreateFromConnectionProfile($p)
         if ($mgr -and $mgr.TetheringOperationalState.ToString() -eq 'On') {{
           Await ($mgr.StopTetheringAsync()) ([Windows.Networking.NetworkOperators.NetworkOperatorTetheringOperationResult]) | Out-Null
-          $stoppedHotspot = $true
+          $releasedHotspot = $true
           break
         }}
       }} catch {{}}
     }}
-    if ($stoppedHotspot) {{
-      Start-Sleep -Milliseconds 1200
+  }} catch {{}}
+  try {{
+    $ics = Get-Service -Name 'icssvc' -ErrorAction SilentlyContinue
+    if ($ics -and $ics.Status -eq 'Running') {{
+      Stop-Service -Name 'icssvc' -Force -ErrorAction SilentlyContinue
+      $releasedHotspot = $true
     }}
   }} catch {{}}
+  if ($releasedHotspot) {{
+    Start-Sleep -Milliseconds 1400
+  }}
 
   [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
   [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
   [Windows.Security.Credentials.PasswordCredential, Windows.Security.Credentials, ContentType=WindowsRuntime] | Out-Null
 
-  Function Start-DirectAp($useNormalDisc) {{
+  Function Start-DirectAp($discMode, $useCustomCreds) {{
     $p = New-Object Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher
     $p.Advertisement.IsAutonomousGroupOwnerEnabled = $true
-    if ($useNormalDisc) {{
+    if ($discMode -eq 'None') {{
+      $p.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::None
+    }} elseif ($discMode -eq 'Normal') {{
       $p.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::Normal
     }}
     $p.Advertisement.LegacySettings.IsEnabled = $true
-    $p.Advertisement.LegacySettings.Ssid = '{ssid}'
-    $cred = New-Object Windows.Security.Credentials.PasswordCredential
-    $cred.Password = '{pass}'
-    $p.Advertisement.LegacySettings.Passphrase = $cred
+    if ($useCustomCreds) {{
+      $p.Advertisement.LegacySettings.Ssid = '{ssid}'
+      $cred = New-Object Windows.Security.Credentials.PasswordCredential
+      $cred.Password = '{pass}'
+      $p.Advertisement.LegacySettings.Passphrase = $cred
+    }}
     $p.Start()
-    $dl = (Get-Date).AddSeconds(5)
+    $dl = (Get-Date).AddSeconds(4)
     while ($p.Status.ToString() -ne 'Started' -and $p.Status.ToString() -ne 'Aborted' -and (Get-Date) -lt $dl) {{
       Start-Sleep -Milliseconds 150
     }}
     return $p
   }}
 
-  $pub = Start-DirectAp $true
+  # Tier 1: Exact config that works on standard Windows Wi-Fi Direct drivers
+  $pub = Start-DirectAp 'None' $true
   if ($pub.Status.ToString() -ne 'Started') {{
     try {{ $pub.Stop() }} catch {{}}
-    Start-Sleep -Milliseconds 1500
-    $pub = Start-DirectAp $false
+    try {{ Stop-Service -Name 'icssvc' -Force -ErrorAction SilentlyContinue }} catch {{}}
+    Start-Sleep -Milliseconds 1200
+    # Tier 2: Normal discoverability + custom SSID
+    $pub = Start-DirectAp 'Normal' $true
+  }}
+  if ($pub.Status.ToString() -ne 'Started') {{
+    try {{ $pub.Stop() }} catch {{}}
+    Start-Sleep -Milliseconds 1000
+    # Tier 3: Let Windows assign native Wi-Fi Direct SSID/password (avoids driver custom-SSID rejection)
+    $pub = Start-DirectAp 'Normal' $false
   }}
 
   if ($pub.Status.ToString() -ne 'Started') {{
-    $wifiUp = $false
+    $wifiState = 'unknown'
     try {{
-      $wifiAdapters = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ $_.MediaType -eq 'Native 802.11' -or $_.InterfaceDescription -match 'Wi-Fi|Wireless|802\.11|WLAN' }}
-      if ($wifiAdapters | Where-Object {{ $_.Status -eq 'Up' -or $_.Status -eq 'Disconnected' }}) {{ $wifiUp = $true }}
+      $wa = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{ $_.MediaType -eq 'Native 802.11' -or $_.InterfaceDescription -match 'Wi-Fi|Wireless|802\.11|WLAN' }} | Select-Object -First 1
+      if ($wa) {{ $wifiState = $wa.Status.ToString() }}
     }} catch {{}}
-    if (-not $wifiUp) {{
-      Write-Output 'FAILED|Wi-Fi Direct AP aborted: Wi-Fi adapter is turned OFF or disabled. Turn Wi-Fi ON in Windows and retry.'
-    }} else {{
-      Write-Output ('FAILED|Wi-Fi Direct AP failed to start (Status=' + $pub.Status.ToString() + '). Turn off Windows Mobile Hotspot / Cast and ensure Wi-Fi is ON, then retry.')
-    }}
+    $icsState = 'unknown'
+    try {{ $icsState = (Get-Service -Name 'icssvc' -ErrorAction SilentlyContinue).Status.ToString() }} catch {{}}
+    Write-Output ('FAILED|Wi-Fi Direct AP failed (Status=' + $pub.Status.ToString() + ', WiFi=' + $wifiState + ', HotspotSvc=' + $icsState + '). Turn off Windows Mobile Hotspot in Settings and retry.')
     [Console]::Out.Flush()
     exit 1
   }}
@@ -300,7 +321,7 @@ try {{
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
             let read_res = tokio::time::timeout(
-                std::time::Duration::from_secs(18),
+                std::time::Duration::from_secs(24),
                 reader.read_line(&mut line),
             )
             .await;
