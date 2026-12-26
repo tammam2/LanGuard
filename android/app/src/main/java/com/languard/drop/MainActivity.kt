@@ -294,6 +294,10 @@ fun LanGuardDropScreen(
     val localIp by discovery.localIp.collectAsState()
     val peers by discovery.peers.collectAsState()
     val transfers by fileDrop.transfers.collectAsState()
+    val updateState by GitHubUpdater.state.collectAsState()
+    LaunchedEffect(Unit) {
+        GitHubUpdater.checkForUpdates(silent = true)
+    }
     val pendingIncoming by fileDrop.pendingIncoming.collectAsState()
     val pendingShared by pendingSharedUrisFlow.collectAsState()
     val selfShareState by selfShare.state.collectAsState()
@@ -617,6 +621,54 @@ fun LanGuardDropScreen(
                 contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
+                // GITHUB UPDATE BANNER
+                val availUpdate = updateState.available
+                if (availUpdate != null) {
+                    item(key = "github_update_banner") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Sky.copy(alpha = 0.14f))
+                                .border(1.dp, Sky, RoundedCornerShape(14.dp))
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Update v${availUpdate.version} Available",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    text = updateState.error ?: updateState.statusMessage ?: availUpdate.assetName,
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 11.sp
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Button(
+                                onClick = {
+                                    if (!updateState.downloading) {
+                                        scope.launch { GitHubUpdater.downloadAndInstall(context) }
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Emerald),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = if (updateState.downloading) "${updateState.progressPct}%" else "Update",
+                                    color = BgDark,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // HEADER
                 item {
                     Row(
@@ -1053,6 +1105,12 @@ fun LanGuardDropScreen(
                                     onCancel = { id ->
                                         fileDrop.cancelTransfer(id)
                                     },
+                                    onTogglePause = { id ->
+                                        fileDrop.togglePause(id)
+                                    },
+                                    onRetry = { id ->
+                                        scope.launch { fileDrop.retryTransfer(id) }
+                                    },
                                     onCopyText = { txt ->
                                         copyToClipboard(txt)
                                     },
@@ -1401,10 +1459,54 @@ private fun SettingsTabContent(
                     fontSize = 20.sp
                 )
                 Text(
-                    "LanGuard Drop v1.7.0 • Saved permanently on device",
+                    "LanGuard Drop v$APP_VERSION • Saved permanently on device",
                     color = Color(0xFF94A3B8),
                     fontSize = 12.sp
                 )
+                Spacer(Modifier.height(8.dp))
+                val upd by GitHubUpdater.state.collectAsState()
+                val ctx = LocalContext.current
+                val updScope = rememberCoroutineScope()
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = { updScope.launch { GitHubUpdater.checkForUpdates(silent = false) } }
+                    ) {
+                        Text(
+                            if (upd.checking) "Checking..." else "Check GitHub Updates",
+                            color = Sky,
+                            fontSize = 12.sp
+                        )
+                    }
+                    val av = upd.available
+                    if (av != null) {
+                        Button(
+                            onClick = {
+                                if (!upd.downloading) {
+                                    updScope.launch { GitHubUpdater.downloadAndInstall(ctx) }
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Emerald)
+                        ) {
+                            Text(
+                                if (upd.downloading) "Downloading ${upd.progressPct}%..." else "Install v${av.version}",
+                                color = BgDark,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+                val uMsg = upd.error ?: upd.statusMessage
+                if (!uMsg.isNullOrBlank()) {
+                    Text(
+                        uMsg,
+                        color = if (upd.error != null) Rose else Emerald,
+                        fontSize = 11.sp
+                    )
+                }
             }
         }
 
@@ -1857,6 +1959,8 @@ private fun TransferCard(
     onInstall: (Uri) -> Unit,
     onOpen: (Uri) -> Unit,
     onCancel: (String) -> Unit,
+    onTogglePause: (String) -> Unit = {},
+    onRetry: (String) -> Unit = {},
     onCopyText: (String) -> Unit,
     onOpenUrl: (String) -> Unit
 ) {
@@ -1869,7 +1973,7 @@ private fun TransferCard(
     val isVideo = lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".mov")
     val isImage = lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp")
     val isRecv = item.direction == "receive"
-    val isActive = item.status == "transferring" || item.status == "connecting" || item.status == "waiting_approval"
+    val isActive = item.status == "transferring" || item.status == "paused" || item.status == "connecting" || item.status == "waiting_approval"
 
     val icon = when {
         item.isText -> if (isHttpUrl(item.textContent)) Icons.Default.Link else Icons.Default.TextSnippet
@@ -1896,6 +2000,7 @@ private fun TransferCard(
         "waiting_approval" -> "Waiting..."
         "rejected" -> "Rejected"
         "cancelled" -> "Cancelled"
+        "paused" -> "Paused"
         "failed" -> "Failed"
         else -> "${(pct * 100).toInt()}%"
     }
@@ -2062,6 +2167,39 @@ private fun TransferCard(
                     modifier = Modifier.weight(1f)
                 )
 
+                if (item.sha256Verified == true) {
+                    Text(
+                        text = "SHA-256 ✓",
+                        color = Emerald,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(end = 6.dp)
+                    )
+                }
+                if (item.status == "transferring" || item.status == "paused") {
+                    OutlinedButton(
+                        onClick = { onTogglePause(item.transferId) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp).padding(end = 4.dp)
+                    ) {
+                        Text(
+                            if (item.paused || item.status == "paused") "Resume" else "Pause",
+                            color = Amber,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                if (item.canRetry && !isRecv && item.sourceUri != null) {
+                    Button(
+                        onClick = { onRetry(item.transferId) },
+                        colors = ButtonDefaults.buttonColors(containerColor = Sky),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp).padding(end = 4.dp)
+                    ) {
+                        Text("Retry", color = BgDark, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
                 if (isRecv && item.status == "completed" && item.savedUri != null) {
                     Spacer(Modifier.width(8.dp))
                     if (isApk) {

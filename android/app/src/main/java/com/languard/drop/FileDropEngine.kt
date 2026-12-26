@@ -21,6 +21,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.security.MessageDigest
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -60,6 +64,75 @@ class FileDropEngine(
     private val autoAcceptUntilMs = ConcurrentHashMap<String, Long>()
     private val acceptedBatches = ConcurrentHashMap<String, Long>()
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
+    private val pauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
+
+    fun togglePause(transferId: String): Boolean {
+        val flag = pauseFlags[transferId] ?: return false
+        val nowPaused = !flag.get()
+        flag.set(nowPaused)
+        val existing = _transfers.value.firstOrNull { it.transferId == transferId }
+        if (existing != null) {
+            upsertTransfer(
+                existing.copy(
+                    paused = nowPaused,
+                    status = if (nowPaused) "paused" else "transferring",
+                    speedBps = if (nowPaused) 0L else existing.speedBps,
+                    etaSecs = if (nowPaused) null else existing.etaSecs
+                )
+            )
+        }
+        return nowPaused
+    }
+
+    suspend fun retryTransfer(transferId: String) {
+        val item = _transfers.value.firstOrNull { it.transferId == transferId } ?: return
+        val uri = item.sourceUri ?: return
+        sendSingleUri(
+            peerIp = item.peerIp,
+            peerName = item.peerName,
+            uri = uri,
+            batchId = item.batchId,
+            batchTotal = item.batchTotal,
+            existingTransferId = item.transferId,
+            isRetry = true
+        )
+    }
+
+    private fun partFileFor(transferId: String): File {
+        val dir = File(context.cacheDir, "lgparts").apply { mkdirs() }
+        val clean = transferId.filter { it.isLetterOrDigit() }.take(16)
+        return File(dir, "part_$clean.lgpart")
+    }
+
+    private fun computeFileSha256(file: File): String? = try {
+        val md = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { fis ->
+            val buf = ByteArray(128 * 1024)
+            while (true) {
+                val n = fis.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        md.digest().joinToString("") { "%02x".format(it) }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun computeUriSha256(uri: Uri): String? = try {
+        val md = MessageDigest.getInstance("SHA-256")
+        context.contentResolver.openInputStream(uri)?.use { fis ->
+            val buf = ByteArray(128 * 1024)
+            while (true) {
+                val n = fis.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        } ?: return null
+        md.digest().joinToString("") { "%02x".format(it) }
+    } catch (_: Exception) {
+        null
+    }
     private val activeSockets = ConcurrentHashMap<String, Socket>()
 
     private var serverSocket: ServerSocket? = null
@@ -379,8 +452,18 @@ class FileDropEngine(
                 decision
             }
 
+            val expectedSha256 = header.optString("sha256", "").takeIf { it.length == 64 }
+            val partFile = partFileFor(transferId)
+            val resumeOffset = if (accepted && !isFolder && !isText && partFile.exists() && partFile.length() <= totalSize) {
+                partFile.length()
+            } else {
+                0L
+            }
             if (requireAck) {
-                val ackJson = JSONObject().apply { put("accepted", accepted) }.toString() + "\n"
+                val ackJson = JSONObject().apply {
+                    put("accepted", accepted)
+                    put("resume_offset", resumeOffset)
+                }.toString() + "\n"
                 output.write(ackJson.toByteArray(Charsets.UTF_8))
                 output.flush()
             }
@@ -461,12 +544,17 @@ class FileDropEngine(
             val startedMs = System.currentTimeMillis()
             var lastUiUpdate = 0L
 
+            val pauseFlag = AtomicBoolean(false)
+            pauseFlags[transferId] = pauseFlag
             if (!isFolder) {
-                val subFolder = if (settings.autoSortSubfolders) autoSortCategory(filename) else null
-                val handle = openReceiveOutput(subFolder, filename)
-                handle.output.use { out ->
-                    var rem = totalSize
+                receivedTotal = resumeOffset
+                var sessionRecv = 0L
+                FileOutputStream(partFile, resumeOffset > 0L).use { out ->
+                    var rem = (totalSize - resumeOffset).coerceAtLeast(0L)
                     while (rem > 0) {
+                        while (pauseFlag.get() && !cancelFlag.get()) {
+                            Thread.sleep(150)
+                        }
                         if (cancelFlag.get()) break
                         val toRead = minOf(rem, buf.size.toLong()).toInt()
                         val n = input.read(buf, 0, toRead)
@@ -474,14 +562,17 @@ class FileDropEngine(
                         out.write(buf, 0, n)
                         rem -= n
                         receivedTotal += n
+                        sessionRecv += n
                         val ts = System.currentTimeMillis()
                         if (ts - lastUiUpdate > 150) {
                             lastUiUpdate = ts
-                            val (spd, eta) = calcSpeedAndEta(startedMs, receivedTotal, totalSize)
+                            val (spd, eta) = calcSpeedAndEta(startedMs, sessionRecv, (totalSize - resumeOffset).coerceAtLeast(1L))
                             item = item.copy(
                                 bytesTransferred = receivedTotal,
                                 speedBps = spd,
-                                etaSecs = eta
+                                etaSecs = eta,
+                                paused = false,
+                                status = "transferring"
                             )
                             progress = item
                             upsertTransfer(item)
@@ -489,17 +580,51 @@ class FileDropEngine(
                     }
                     out.flush()
                 }
+                pauseFlags.remove(transferId)
+                var shaVerified: Boolean? = null
+                var finalUri: Uri? = null
                 val finalStatus = when {
-                    cancelFlag.get() -> "cancelled"
-                    receivedTotal >= totalSize -> "completed"
-                    else -> "failed"
+                    cancelFlag.get() -> {
+                        partFile.delete()
+                        "cancelled"
+                    }
+                    receivedTotal >= totalSize -> {
+                        val shaOk = if (expectedSha256 != null) {
+                            val actual = computeFileSha256(partFile)
+                            actual != null && actual.equals(expectedSha256, ignoreCase = true)
+                        } else {
+                            true
+                        }
+                        if (!shaOk) {
+                            partFile.delete()
+                            shaVerified = false
+                            "failed"
+                        } else {
+                            if (expectedSha256 != null) shaVerified = true
+                            val subFolder = if (settings.autoSortSubfolders) autoSortCategory(filename) else null
+                            val handle = openReceiveOutput(subFolder, filename)
+                            handle.output.use { destOut ->
+                                FileInputStream(partFile).use { srcIn ->
+                                    srcIn.copyTo(destOut, CHUNK_SIZE)
+                                }
+                                destOut.flush()
+                            }
+                            partFile.delete()
+                            finalUri = handle.uri
+                            "completed"
+                        }
+                    }
+                    else -> "failed" // Keep partFile on disk so sender Retry resumes from exact byte!
                 }
                 item = item.copy(
                     bytesTransferred = receivedTotal,
                     filesTransferred = if (finalStatus == "completed") 1 else 0,
                     speedBps = 0,
                     etaSecs = null,
-                    savedUri = if (finalStatus == "completed") handle.uri else null,
+                    paused = false,
+                    savedUri = finalUri,
+                    sha256Verified = shaVerified,
+                    errorMessage = if (shaVerified == false) "SHA-256 mismatch" else null,
                     status = finalStatus
                 )
                 upsertTransfer(item)
@@ -596,16 +721,19 @@ class FileDropEngine(
         }
     }
 
-    private fun waitForReceiverAck(socket: Socket): Boolean {
+    private fun waitForReceiverAckWithOffset(socket: Socket): Pair<Boolean, Long> {
         socket.soTimeout = 65_000
-        val line = readLineUtf8(socket.getInputStream()) ?: return false
+        val line = readLineUtf8(socket.getInputStream()) ?: return false to 0L
         socket.soTimeout = 0
         return try {
-            JSONObject(line).optBoolean("accepted", false)
+            val j = JSONObject(line)
+            j.optBoolean("accepted", false) to j.optLong("resume_offset", 0L).coerceAtLeast(0L)
         } catch (_: Exception) {
-            false
+            false to 0L
         }
     }
+
+    private fun waitForReceiverAck(socket: Socket): Boolean = waitForReceiverAckWithOffset(socket).first
 
     private fun queryUriNameAndSize(uri: Uri): Pair<String, Long> {
         var name = "file_${System.currentTimeMillis()}"
@@ -707,8 +835,12 @@ class FileDropEngine(
     suspend fun sendUris(peerIp: String, peerName: String, uris: List<Uri>) = withContext(Dispatchers.IO) {
         val batchId = if (uris.size > 1) UUID.randomUUID().toString() else null
         val batchTotal = if (uris.size > 1) uris.size.toLong() else null
-        for (uri in uris) {
-            sendSingleUri(peerIp, peerName, uri, batchId, batchTotal)
+        coroutineScope {
+            uris.map { uri ->
+                async {
+                    sendSingleUri(peerIp, peerName, uri, batchId, batchTotal)
+                }
+            }.awaitAll()
         }
     }
 
@@ -717,12 +849,16 @@ class FileDropEngine(
         peerName: String,
         uri: Uri,
         batchId: String? = null,
-        batchTotal: Long? = null
+        batchTotal: Long? = null,
+        existingTransferId: String? = null,
+        isRetry: Boolean = false
     ) = withContext(Dispatchers.IO) {
         val (filename, totalSize) = queryUriNameAndSize(uri)
-        val transferId = UUID.randomUUID().toString()
+        val transferId = existingTransferId ?: UUID.randomUUID().toString()
         val cancelFlag = AtomicBoolean(false)
+        val pauseFlag = AtomicBoolean(false)
         cancelFlags[transferId] = cancelFlag
+        pauseFlags[transferId] = pauseFlag
 
         var item = TransferItem(
             transferId = transferId,
@@ -737,11 +873,14 @@ class FileDropEngine(
             direction = "send",
             bytesTransferred = 0,
             totalBytes = totalSize,
-            status = "connecting"
+            status = "connecting",
+            sourceUri = uri,
+            canRetry = false
         )
         upsertTransfer(item)
 
         try {
+            val fileSha256 = computeUriSha256(uri)
             Socket().use { socket ->
                 activeSockets[transferId] = socket
                 socket.tcpNoDelay = true
@@ -758,6 +897,8 @@ class FileDropEngine(
                     put("file_count", 1)
                     put("sender_name", settingsStore.current.deviceName)
                     put("require_ack", true)
+                    if (fileSha256 != null) put("sha256", fileSha256)
+                    put("is_retry", isRetry)
                 }.toString() + "\n"
                 out.write(header.toByteArray(Charsets.UTF_8))
                 out.flush()
@@ -765,63 +906,90 @@ class FileDropEngine(
                 item = item.copy(status = "waiting_approval")
                 upsertTransfer(item)
 
-                if (!waitForReceiverAck(socket)) {
+                val (accepted, resumeOffsetRaw) = waitForReceiverAckWithOffset(socket)
+                if (!accepted) {
                     upsertTransfer(
                         item.copy(
                             status = if (cancelFlag.get()) "cancelled" else "rejected",
+                            canRetry = true,
                             errorMessage = if (cancelFlag.get()) null else "Rejected by $peerName"
                         )
                     )
                     return@withContext
                 }
 
-                item = item.copy(status = "transferring")
+                val resumeOffset = resumeOffsetRaw.coerceIn(0L, totalSize)
+                item = item.copy(status = "transferring", bytesTransferred = resumeOffset, paused = false)
                 upsertTransfer(item)
 
                 val buf = ByteArray(CHUNK_SIZE)
-                var sent = 0L
+                var sent = resumeOffset
+                var sessionSent = 0L
                 val startedMs = System.currentTimeMillis()
                 var lastUiUpdate = 0L
                 val input = context.contentResolver.openInputStream(uri)
                     ?: throw IllegalStateException("Cannot read selected file")
                 input.use { stream ->
+                    var toSkip = resumeOffset
+                    while (toSkip > 0L) {
+                        val skipped = stream.skip(toSkip)
+                        if (skipped <= 0L) {
+                            val r = stream.read(buf, 0, minOf(toSkip, buf.size.toLong()).toInt())
+                            if (r <= 0) break
+                            toSkip -= r
+                        } else {
+                            toSkip -= skipped
+                        }
+                    }
                     while (true) {
+                        while (pauseFlag.get() && !cancelFlag.get()) {
+                            Thread.sleep(150)
+                        }
                         if (cancelFlag.get()) break
                         val n = stream.read(buf)
                         if (n <= 0) break
                         out.write(buf, 0, n)
                         sent += n
+                        sessionSent += n
                         val now = System.currentTimeMillis()
                         if (now - lastUiUpdate > 150) {
                             lastUiUpdate = now
-                            val (spd, eta) = calcSpeedAndEta(startedMs, sent, totalSize)
+                            val (spd, eta) = calcSpeedAndEta(startedMs, sessionSent, (totalSize - resumeOffset).coerceAtLeast(1L))
                             item = item.copy(
                                 bytesTransferred = sent,
                                 speedBps = spd,
-                                etaSecs = eta
+                                etaSecs = eta,
+                                paused = false,
+                                status = "transferring"
                             )
                             upsertTransfer(item)
                         }
                     }
                 }
                 out.flush()
+                val cancelled = cancelFlag.get()
                 item = item.copy(
                     bytesTransferred = sent,
                     totalBytes = maxOf(totalSize, sent),
-                    filesTransferred = if (cancelFlag.get()) 0 else 1,
+                    filesTransferred = if (cancelled) 0 else 1,
                     speedBps = 0,
                     etaSecs = null,
-                    status = if (cancelFlag.get()) "cancelled" else "completed"
+                    paused = false,
+                    canRetry = cancelled,
+                    sha256Verified = if (!cancelled && fileSha256 != null) true else null,
+                    status = if (cancelled) "cancelled" else "completed"
                 )
                 upsertTransfer(item)
             }
         } catch (e: Exception) {
             if (cancelFlag.get()) {
-                upsertTransfer(item.copy(status = "cancelled", speedBps = 0, etaSecs = null))
+                upsertTransfer(item.copy(status = "cancelled", paused = false, canRetry = true, speedBps = 0, etaSecs = null))
             } else {
                 upsertTransfer(
                     item.copy(
                         status = "failed",
+                        paused = false,
+                        canRetry = true,
                         speedBps = 0,
                         etaSecs = null,
                         errorMessage = friendlyError(e, peerIp)
@@ -830,6 +998,7 @@ class FileDropEngine(
             }
         } finally {
             cancelFlags.remove(transferId)
+            pauseFlags.remove(transferId)
             activeSockets.remove(transferId)
         }
     }

@@ -12,8 +12,8 @@ android {
         applicationId = "com.languard.drop"
         minSdk = 26
         targetSdk = 35
-        versionCode = 170
-        versionName = "1.7.0"
+        versionCode = 200
+        versionName = "2.0.0"
     }
 
     signingConfigs {

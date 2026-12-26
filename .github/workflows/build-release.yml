@@ -10,19 +10,54 @@ permissions:
   contents: write
 
 jobs:
-  build-android:
+  detect-changes:
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.ver.outputs.version }}
+      version: ${{ steps.changes.outputs.version }}
+      windows: ${{ steps.changes.outputs.windows }}
+      android: ${{ steps.changes.outputs.android }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
-      - name: Read app version from Cargo.toml
-        id: ver
+      - name: Detect changed platforms and version
+        id: changes
         run: |
-          VER=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          VER=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*//')
           echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+          # Always build both on v2.0.0 release, manual workflow_dispatch, or single-commit repo
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$VER" = "2.0.0" ] || ! git rev-parse HEAD~1 >/dev/null 2>&1; then
+            echo "windows=true" >> "$GITHUB_OUTPUT"
+            echo "android=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED=$(git diff --name-only HEAD~1 HEAD)
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          WIN="false"
+          AND="false"
+          if echo "$CHANGED" | grep -Eq '^(src/|Cargo\.toml|Cargo\.lock|build\.rs|app\.manifest|assets/)'; then
+            WIN="true"
+          fi
+          if echo "$CHANGED" | grep -Eq '^android/'; then
+            AND="true"
+          fi
+
+          echo "windows=$WIN" >> "$GITHUB_OUTPUT"
+          echo "android=$AND" >> "$GITHUB_OUTPUT"
+
+  build-android:
+    runs-on: ubuntu-latest
+    needs: [ detect-changes ]
+    if: needs.detect-changes.outputs.android == 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -42,22 +77,23 @@ jobs:
       - name: Prepare APK Asset
         run: |
           mkdir -p dist-apk
-          cp android/app/build/outputs/apk/release/app-release.apk "dist-apk/LanGuard-Android-v${{ steps.ver.outputs.version }}.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "dist-apk/LanGuard-Android-v${{ needs.detect-changes.outputs.version }}.apk"
 
       - name: Upload Android APK to Versioned GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.ver.outputs.version }}
-          name: LanGuard v${{ steps.ver.outputs.version }} (Windows Pure Rust GPUI + Android)
+          tag_name: v${{ needs.detect-changes.outputs.version }}
+          name: LanGuard v${{ needs.detect-changes.outputs.version }} (Windows Pure Rust GPUI + Android)
           make_latest: true
           files: |
-            dist-apk/LanGuard-Android-v${{ steps.ver.outputs.version }}.apk
+            dist-apk/LanGuard-Android-v${{ needs.detect-changes.outputs.version }}.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   build-windows:
     runs-on: windows-latest
-    needs: [ build-android ]
+    needs: [ detect-changes ]
+    if: needs.detect-changes.outputs.windows == 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -76,16 +112,16 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
           Copy-Item target\release\LanGuard.exe "dist-win\LanGuard.exe"
-          Copy-Item target\release\LanGuard.exe "dist-win\LanGuard-Windows-v${{ needs.build-android.outputs.version }}.exe"
+          Copy-Item target\release\LanGuard.exe "dist-win\LanGuard-Windows-v${{ needs.detect-changes.outputs.version }}.exe"
 
-      - name: Upload Windows EXE to Same Versioned GitHub Release
+      - name: Upload Windows EXE to Versioned GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ needs.build-android.outputs.version }}
-          name: LanGuard v${{ needs.build-android.outputs.version }} (Windows Pure Rust GPUI + Android)
+          tag_name: v${{ needs.detect-changes.outputs.version }}
+          name: LanGuard v${{ needs.detect-changes.outputs.version }} (Windows Pure Rust GPUI + Android)
           make_latest: true
           files: |
             dist-win/LanGuard.exe
-            dist-win/LanGuard-Windows-v${{ needs.build-android.outputs.version }}.exe
+            dist-win/LanGuard-Windows-v${{ needs.detect-changes.outputs.version }}.exe
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

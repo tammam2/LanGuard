@@ -257,7 +257,8 @@ class LanGuardDropService : Service() {
         }
 
         val builder = NotificationCompat.Builder(this, CHANNEL_STATUS)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_languard)
+            .setColor(0xFF10B981.toInt())
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openAppPendingIntent())
@@ -330,7 +331,8 @@ class LanGuardDropService : Service() {
         }
 
         return NotificationCompat.Builder(this, CHANNEL_INCOMING)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_languard)
+            .setColor(0xFF10B981.toInt())
             .setContentTitle(title)
             .setContentText(body)
             .setPriority(NotificationCompat.PRIORITY_HIGH)

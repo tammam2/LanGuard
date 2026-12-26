@@ -2,6 +2,8 @@ package com.languard.drop
 
 import android.net.Uri
 
+const val APP_VERSION = "2.0.0"
+
 data class PeerDevice(
     val peerId: String,
     val username: String,
@@ -40,9 +42,29 @@ data class TransferItem(
     val totalBytes: Long = 0,
     val speedBps: Long = 0,
     val etaSecs: Long? = null,
-    val status: String = "transferring", // "connecting" | "waiting_approval" | "transferring" | "completed" | "rejected" | "cancelled" | "failed"
+    val status: String = "transferring", // "connecting" | "waiting_approval" | "transferring" | "paused" | "completed" | "rejected" | "cancelled" | "failed"
     val savedUri: Uri? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val paused: Boolean = false,
+    val canRetry: Boolean = false,
+    val sourceUri: Uri? = null,
+    val sha256Verified: Boolean? = null
+)
+
+data class AndroidUpdateInfo(
+    val version: String,
+    val downloadUrl: String,
+    val assetName: String,
+    val htmlUrl: String
+)
+
+data class AndroidUpdateState(
+    val checking: Boolean = false,
+    val available: AndroidUpdateInfo? = null,
+    val downloading: Boolean = false,
+    val progressPct: Int = 0,
+    val statusMessage: String? = null,
+    val error: String? = null
 )
 
 data class InstalledAppInfo(
