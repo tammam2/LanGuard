@@ -200,7 +200,18 @@ pub async fn download_and_install_update(state: &AppState) -> Result<()> {
 
         // Self-swap CMD script: waits for LanGuard PID to exit, moves new exe over current exe, relaunches.
         let script = format!(
-            "@echo off\r\n             :waitloop\r\n             tasklist /FI "PID eq {pid}" 2>NUL | find /I "{pid}" >NUL\r\n             if "%ERRORLEVEL%"=="0" (\r\n               timeout /t 1 /nobreak >NUL\r\n               goto waitloop\r\n             )\r\n             move /Y "{new_exe}" "{cur_exe}" >NUL\r\n             start "" "{cur_exe}"\r\n             del "%~f0"\r\n",
+            concat!(
+                "@echo off\r\n",
+                ":waitloop\r\n",
+                "tasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\n",
+                "if \"%ERRORLEVEL%\"==\"0\" (\r\n",
+                "  timeout /t 1 /nobreak >NUL\r\n",
+                "  goto waitloop\r\n",
+                ")\r\n",
+                "move /Y \"{new_exe}\" \"{cur_exe}\" >NUL\r\n",
+                "start \"\" \"{cur_exe}\"\r\n",
+                "del \"%~f0\"\r\n"
+            ),
             pid = pid,
             new_exe = new_exe_path.display(),
             cur_exe = current_exe.display()

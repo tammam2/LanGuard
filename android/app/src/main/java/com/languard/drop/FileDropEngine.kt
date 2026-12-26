@@ -119,19 +119,22 @@ class FileDropEngine(
         null
     }
 
-    private fun computeUriSha256(uri: Uri): String? = try {
-        val md = MessageDigest.getInstance("SHA-256")
-        context.contentResolver.openInputStream(uri)?.use { fis ->
-            val buf = ByteArray(128 * 1024)
-            while (true) {
-                val n = fis.read(buf)
-                if (n <= 0) break
-                md.update(buf, 0, n)
+    private fun computeUriSha256(uri: Uri): String? {
+        return try {
+            val md = MessageDigest.getInstance("SHA-256")
+            val stream = context.contentResolver.openInputStream(uri) ?: return null
+            stream.use { fis ->
+                val buf = ByteArray(128 * 1024)
+                while (true) {
+                    val n = fis.read(buf)
+                    if (n <= 0) break
+                    md.update(buf, 0, n)
+                }
             }
-        } ?: return null
-        md.digest().joinToString("") { "%02x".format(it) }
-    } catch (_: Exception) {
-        null
+            md.digest().joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            null
+        }
     }
     private val activeSockets = ConcurrentHashMap<String, Socket>()
 

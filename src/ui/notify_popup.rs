@@ -49,8 +49,9 @@ impl NotifyPopupView {
 
     fn respond(&mut self, transfer_id: String, accept: bool, trust_5min: bool, window: &mut Window, cx: &mut Context<Self>) {
         let st = self.state.clone();
-        st.rt.spawn(async move {
-            actions::respond_incoming_transfer(&st, transfer_id, accept, trust_5min).await;
+        let tid = transfer_id.clone();
+        st.rt.clone().spawn(async move {
+            actions::respond_incoming_transfer(&st, tid, accept, trust_5min).await;
         });
         self.pending.retain(|p| p.transfer_id != transfer_id);
         if self.pending.is_empty() {

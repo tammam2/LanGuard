@@ -95,7 +95,7 @@ impl LanGuardView {
         cx.spawn_in(window, async move |this, cx| {
             let st_bg = st_hc.clone();
             let report = st_bg
-                .rt
+                .rt.clone()
                 .spawn(async move { lan_fixer::run_health_check(&st_bg).await })
                 .await
                 .ok();
@@ -133,7 +133,7 @@ impl LanGuardView {
 
                 let st_read = st_ev.clone();
                 let (s, p, t) = st_read
-                    .rt
+                    .rt.clone()
                     .spawn(async move {
                         let s = st_read.snapshot().await;
                         let inner = st_read.inner.read().await;
@@ -523,7 +523,7 @@ impl LanGuardView {
                                 let idx = next.interface_index;
                                 let name = next.name.clone();
                                 let st = this.state.clone();
-                                st.rt.spawn(async move {
+                                st.rt.clone().spawn(async move {
                                     let _ = actions::select_adapter(&st, idx).await;
                                 });
                                 this.show_toast(format!("Switched adapter to {}", name), false, cx);
@@ -559,7 +559,7 @@ impl LanGuardView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         let target = !this.snap.data_blocker_active;
                         let st = this.state.clone();
-                        st.rt.spawn(async move {
+                        st.rt.clone().spawn(async move {
                             match actions::set_local_data_block(&st, target).await {
                                 Ok(()) => st.emit_ui(UiEvent::Toast {
                                     message: if target {
@@ -711,7 +711,7 @@ impl LanGuardView {
                                 cx.spawn_in(window, async move |this, cx| {
                                     let st_bg = st.clone();
                                     let res = st_bg
-                                        .rt
+                                        .rt.clone()
                                         .spawn(async move { lan_fixer::fix_all_lan_issues(&st_bg).await })
                                         .await;
                                     let _ = this.update_in(cx, |this, _, cx| match res {
@@ -748,7 +748,7 @@ impl LanGuardView {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let st = this.state.clone();
-                                st.rt.spawn(async move {
+                                st.rt.clone().spawn(async move {
                                     let _ = actions::emergency_restore_internet(&st).await;
                                     st.emit_ui(UiEvent::Toast {
                                         message: "Full Internet & original network settings restored.".to_string(),
@@ -831,7 +831,7 @@ impl LanGuardView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let st = this.state.clone();
                                         let id = id_a.clone();
-                                        st.rt.spawn(async move {
+                                        st.rt.clone().spawn(async move {
                                             actions::respond_incoming_transfer(&st, id, true, false).await;
                                         });
                                         cx.notify();
@@ -853,7 +853,7 @@ impl LanGuardView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let st = this.state.clone();
                                         let id = id_t.clone();
-                                        st.rt.spawn(async move {
+                                        st.rt.clone().spawn(async move {
                                             actions::respond_incoming_transfer(&st, id, true, true).await;
                                         });
                                         cx.notify();
@@ -875,7 +875,7 @@ impl LanGuardView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let st = this.state.clone();
                                         let id = id_r.clone();
-                                        st.rt.spawn(async move {
+                                        st.rt.clone().spawn(async move {
                                             actions::respond_incoming_transfer(&st, id, false, false).await;
                                         });
                                         cx.notify();
@@ -1024,7 +1024,7 @@ impl LanGuardView {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let st = this.state.clone();
-                                st.rt.spawn(async move {
+                                st.rt.clone().spawn(async move {
                                     lan_discovery::refresh_lobby_now(&st).await;
                                     st.emit_ui(UiEvent::Toast {
                                         message: "Refreshed LAN lobby peers.".to_string(),
@@ -1104,7 +1104,7 @@ impl LanGuardView {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let st = this.state.clone();
                                 let p = path.clone();
-                                st.rt.spawn(async move {
+                                st.rt.clone().spawn(async move {
                                     match actions::unblock_game_exe(&st, p).await {
                                         Ok(()) => st.emit_ui(UiEvent::Toast {
                                             message: "Unblocked .exe for this session.".to_string(),
@@ -1176,7 +1176,7 @@ impl LanGuardView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let st = this.state.clone();
                                         let p = exe.clone();
-                                        st.rt.spawn(async move {
+                                        st.rt.clone().spawn(async move {
                                             let _ = actions::unblock_game_exe(&st, p).await;
                                             st.emit_ui(UiEvent::Toast {
                                                 message: "Game .exe unblocked in WFP.".to_string(),
@@ -1206,7 +1206,7 @@ impl LanGuardView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let st = this.state.clone();
                                         let id = del_id.clone();
-                                        st.rt.spawn(async move {
+                                        st.rt.clone().spawn(async move {
                                             actions::delete_game_profile(&st, &id).await;
                                         });
                                         cx.notify();
@@ -1264,7 +1264,7 @@ impl LanGuardView {
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let st = this.state.clone();
-                                        st.rt.spawn(async move {
+                                        st.rt.clone().spawn(async move {
                                             match actions::trigger_local_auth_peek(&st, secs).await {
                                                 Ok(()) => st.emit_ui(UiEvent::Toast {
                                                     message: format!("Smart Auth Peek active for {}s...", secs),
@@ -1319,7 +1319,7 @@ impl LanGuardView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let st = this.state.clone();
                                         let custom_name = this.new_profile_name.trim().to_string();
-                                        st.rt.spawn_blocking(move || {
+                                        st.rt.clone().spawn_blocking(move || {
                                             if let Some(path) = rfd::FileDialog::new()
                                                 .add_filter("Executable", &["exe"])
                                                 .pick_file()
@@ -1331,7 +1331,7 @@ impl LanGuardView {
                                                     custom_name
                                                 };
                                                 let st2 = st.clone();
-                                                st.rt.spawn(async move {
+                                                st.rt.clone().spawn(async move {
                                                     let _ = actions::save_game_profile(&st2, name, path_str).await;
                                                 });
                                             }
@@ -1484,7 +1484,7 @@ impl LanGuardView {
                                                 cx.spawn_in(window, async move |this, cx| {
                                                     let st_bg = st.clone();
                                                     let r = st_bg
-                                                        .rt
+                                                        .rt.clone()
                                                         .spawn(async move { lan_fixer::run_health_check(&st_bg).await })
                                                         .await
                                                         .ok();
@@ -1515,7 +1515,7 @@ impl LanGuardView {
                                                 cx.spawn_in(window, async move |this, cx| {
                                                     let st_bg = st.clone();
                                                     let res = st_bg
-                                                        .rt
+                                                        .rt.clone()
                                                         .spawn(async move { lan_fixer::fix_all_lan_issues(&st_bg).await })
                                                         .await;
                                                     let _ = this.update_in(cx, |this, _, cx| match res {
@@ -1629,7 +1629,7 @@ impl LanGuardView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let next = !this.snap.broadcast_relay_active;
                                         let st = this.state.clone();
-                                        st.rt.spawn(async move {
+                                        st.rt.clone().spawn(async move {
                                             actions::toggle_broadcast_relay(&st, next).await;
                                         });
                                         cx.notify();
@@ -1784,7 +1784,7 @@ impl LanGuardView {
                                         cx.spawn_in(window, async move |this, cx| {
                                             let st_bg = st.clone();
                                             let res = st_bg
-                                                .rt
+                                                .rt.clone()
                                                 .spawn(async move {
                                                     if active {
                                                         actions::stop_hotspot(&st_bg).await
@@ -1804,7 +1804,7 @@ impl LanGuardView {
                                         })
                                         .detach();
                                     }))
-                                    .child(if this.hotspot_busy {
+                                    .child(if self.hotspot_busy {
                                         "Working..."
                                     } else if hotspot_active {
                                         "Stop Hotspot"
@@ -2171,7 +2171,7 @@ impl LanGuardView {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let st = this.state.clone();
                                             let id = tid_pause.clone();
-                                            st.rt.spawn(async move {
+                                            st.rt.clone().spawn(async move {
                                                 let paused = actions::toggle_pause_transfer(&st, id).await;
                                                 st.emit_ui(UiEvent::Toast {
                                                     message: if paused {
@@ -2201,7 +2201,7 @@ impl LanGuardView {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let st = this.state.clone();
                                             let id = tid_cancel.clone();
-                                            st.rt.spawn(async move {
+                                            st.rt.clone().spawn(async move {
                                                 actions::cancel_transfer(&st, &id).await;
                                             });
                                             cx.notify();
@@ -2226,7 +2226,7 @@ impl LanGuardView {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let st = this.state.clone();
                                             let id = tid_retry.clone();
-                                            st.rt.spawn(async move {
+                                            st.rt.clone().spawn(async move {
                                                 if let Err(e) = actions::retry_transfer(&st, id).await {
                                                     st.emit_ui(UiEvent::Toast {
                                                         message: format!("Retry failed: {}", e),
@@ -2410,7 +2410,7 @@ impl LanGuardView {
                                                 .unwrap_or_else(|| ip.clone());
                                             let paths = std::mem::take(&mut this.queued_paths);
                                             let st = this.state.clone();
-                                            st.rt.spawn(async move {
+                                            st.rt.clone().spawn(async move {
                                                 if let Err(e) = actions::send_files_batch(&st, ip, name, paths).await {
                                                     st.emit_ui(UiEvent::Toast {
                                                         message: format!("Send failed: {}", e),
@@ -2574,7 +2574,7 @@ impl LanGuardView {
                                             .unwrap_or_else(|| ip.clone());
                                         this.quick_text.clear();
                                         let st = this.state.clone();
-                                        st.rt.spawn(async move {
+                                        st.rt.clone().spawn(async move {
                                             match actions::send_text_msg(&st, ip, name, msg).await {
                                                 Ok(()) => st.emit_ui(UiEvent::Toast {
                                                     message: "Text sent!".to_string(),
@@ -2652,7 +2652,7 @@ impl LanGuardView {
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let st = this.state.clone();
-                                        st.rt.spawn(async move {
+                                        st.rt.clone().spawn(async move {
                                             actions::clear_transfer_history(&st).await;
                                         });
                                         cx.notify();
@@ -2720,7 +2720,7 @@ impl LanGuardView {
                                         let mut updated = this.snap.settings.clone();
                                         updated.device_name = this.device_name_draft.trim().to_string();
                                         let st = this.state.clone();
-                                        st.rt.spawn(async move {
+                                        st.rt.clone().spawn(async move {
                                             let _ = actions::update_settings(&st, updated).await;
                                             st.emit_ui(UiEvent::Toast {
                                                 message: "Device name saved!".to_string(),
@@ -2763,11 +2763,11 @@ impl LanGuardView {
                                             .on_click(cx.listener(|this, _, _, _| {
                                                 let st = this.state.clone();
                                                 let mut updated = this.snap.settings.clone();
-                                                st.rt.spawn_blocking(move || {
+                                                st.rt.clone().spawn_blocking(move || {
                                                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                                                         updated.receive_folder = Some(dir.to_string_lossy().to_string());
                                                         let st2 = st.clone();
-                                                        st.rt.spawn(async move {
+                                                        st.rt.clone().spawn(async move {
                                                             let _ = actions::update_settings(&st2, updated).await;
                                                         });
                                                     }
@@ -2789,7 +2789,7 @@ impl LanGuardView {
                                                 let mut updated = this.snap.settings.clone();
                                                 updated.receive_folder = None;
                                                 let st = this.state.clone();
-                                                st.rt.spawn(async move {
+                                                st.rt.clone().spawn(async move {
                                                     let _ = actions::update_settings(&st, updated).await;
                                                 });
                                                 this.show_toast("Reset receive folder to default.", false, cx);
@@ -2825,7 +2825,7 @@ impl LanGuardView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let st = this.state.clone();
                                         let u: AppSettings = upd.clone();
-                                        st.rt.spawn(async move {
+                                        st.rt.clone().spawn(async move {
                                             let _ = actions::update_settings(&st, u).await;
                                         });
                                         cx.notify();
@@ -2873,7 +2873,7 @@ impl LanGuardView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let active = this.snap.self_share.active;
                                         let st = this.state.clone();
-                                        st.rt.spawn(async move {
+                                        st.rt.clone().spawn(async move {
                                             let res = if active {
                                                 actions::stop_self_share(&st).await
                                             } else {
@@ -3020,7 +3020,7 @@ impl LanGuardView {
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 let st = this.state.clone();
-                                                st.rt.spawn(async move {
+                                                st.rt.clone().spawn(async move {
                                                     let _ = actions::check_for_updates(&st, false).await;
                                                 });
                                                 this.show_toast("Checking GitHub for updates...", false, cx);
@@ -3050,7 +3050,7 @@ impl LanGuardView {
                                                         return;
                                                     }
                                                     let st = this.state.clone();
-                                                    st.rt.spawn(async move {
+                                                    st.rt.clone().spawn(async move {
                                                         if let Err(e) = actions::download_and_install_update(&st).await {
                                                             st.emit_ui(UiEvent::Toast {
                                                                 message: format!("Update failed: {}", e),
@@ -3129,7 +3129,7 @@ impl LanGuardView {
                             return;
                         }
                         let st = this.state.clone();
-                        st.rt.spawn(async move {
+                        st.rt.clone().spawn(async move {
                             if let Err(e) = actions::download_and_install_update(&st).await {
                                 st.emit_ui(UiEvent::Toast {
                                     message: format!("Update failed: {}", e),

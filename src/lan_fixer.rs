@@ -75,7 +75,7 @@ mod win_net {
     };
     use windows::Win32::Networking::NetworkListManager::{
         INetworkListManager, NetworkListManager, NLM_ENUM_NETWORK_CONNECTED,
-        NLM_NETWORK_CATEGORY_DOMAIN_NETWORK, NLM_NETWORK_CATEGORY_PRIVATE,
+        NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED, NLM_NETWORK_CATEGORY_PRIVATE,
         NLM_NETWORK_CATEGORY_PUBLIC,
     };
     use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
@@ -160,7 +160,7 @@ mod win_net {
             loop {
                 let mut net = [None];
                 let mut fetched = 0u32;
-                if enum_nets.Next(&mut net, &mut fetched).is_err() || fetched == 0 {
+                if enum_nets.Next(&mut net, Some(&mut fetched)).is_err() || fetched == 0 {
                     break;
                 }
                 if let Some(n) = &net[0] {
@@ -168,7 +168,7 @@ mod win_net {
                         if cat == NLM_NETWORK_CATEGORY_PUBLIC {
                             any_public = true;
                         } else if cat == NLM_NETWORK_CATEGORY_PRIVATE
-                            || cat == NLM_NETWORK_CATEGORY_DOMAIN_NETWORK
+                            || cat == NLM_NETWORK_CATEGORY_DOMAIN_AUTHENTICATED
                         {
                             any_private = true;
                         }
@@ -204,7 +204,7 @@ mod win_net {
             loop {
                 let mut net = [None];
                 let mut fetched = 0u32;
-                if enum_nets.Next(&mut net, &mut fetched).is_err() || fetched == 0 {
+                if enum_nets.Next(&mut net, Some(&mut fetched)).is_err() || fetched == 0 {
                     break;
                 }
                 if let Some(n) = &net[0] {
@@ -679,24 +679,31 @@ pub async fn apply_local_policy_now(state: &AppState, policy: InternetPolicy) ->
 
     {
         let mut wfp = state.wfp.lock().await;
+        let _ = (&local_ip, prefix);
         match &policy {
             InternetPolicy::BlockAll => {
-                wfp.apply_block_all(&local_ip, prefix, &unblocked)?;
+                wfp.enable_lan_only_block()?;
+                for exe in &unblocked {
+                    let _ = wfp.allow_app_internet(exe);
+                }
             }
             InternetPolicy::TimedPeek { .. } => {
-                wfp.apply_full_internet();
+                let _ = wfp.disable_lan_only_block();
             }
             InternetPolicy::AppWhitelist { apps, .. } => {
+                wfp.enable_lan_only_block()?;
                 let mut combined = unblocked.clone();
                 for a in apps {
                     if !combined.iter().any(|x| x.eq_ignore_ascii_case(a)) {
                         combined.push(a.clone());
                     }
                 }
-                wfp.apply_block_all(&local_ip, prefix, &combined)?;
+                for exe in &combined {
+                    let _ = wfp.allow_app_internet(exe);
+                }
             }
             InternetPolicy::FullInternet => {
-                wfp.apply_full_internet();
+                let _ = wfp.disable_lan_only_block();
             }
         }
     }

@@ -3,7 +3,6 @@ name: Build & Release LanGuard (Windows Pure Rust GPUI + Android)
 on:
   push:
     branches: [ main, master ]
-    tags: [ 'v*' ]
   workflow_dispatch:
 
 permissions:
