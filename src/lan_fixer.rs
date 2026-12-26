@@ -671,7 +671,7 @@ pub async fn restore_network_snapshot() -> Result<()> {
     Ok(())
 }
 
-pub async fn apply_local_policy_now(state: &AppState, policy: InternetPolicy) -> Result<()> {
+async fn apply_local_policy_core(state: &AppState, policy: InternetPolicy) -> Result<()> {
     let (local_ip, prefix, unblocked) = {
         let s = state.inner.read().await;
         (s.local_ip.clone(), s.subnet_prefix, s.unblocked_exes.clone())
@@ -726,6 +726,11 @@ pub async fn apply_local_policy_now(state: &AppState, policy: InternetPolicy) ->
         s.traffic.locked_ssid = ssid;
     }
     state.emit_ui(UiEvent::StateChanged);
+    Ok(())
+}
+
+pub async fn apply_local_policy_now(state: &AppState, policy: InternetPolicy) -> Result<()> {
+    apply_local_policy_core(state, policy.clone()).await?;
 
     if let InternetPolicy::TimedPeek { until_unix } = policy {
         let wait_secs = (until_unix - Utc::now().timestamp()).max(1) as u64;
@@ -737,7 +742,7 @@ pub async fn apply_local_policy_now(state: &AppState, policy: InternetPolicy) ->
                 InternetPolicy::TimedPeek { until_unix: u } if u == until_unix
             );
             if still_peeking {
-                let _ = Box::pin(apply_local_policy_now(&st_clone, InternetPolicy::BlockAll)).await;
+                let _ = apply_local_policy_core(&st_clone, InternetPolicy::BlockAll).await;
                 st_clone.emit_ui(UiEvent::Toast {
                     message: "Smart Auth Peek ended — Internet Data Block re-engaged.".to_string(),
                     is_error: false,
