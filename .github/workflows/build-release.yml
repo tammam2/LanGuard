@@ -39,7 +39,7 @@ jobs:
 
           WIN="false"
           AND="false"
-          if echo "$CHANGED" | grep -Eq '^(src/|public/|src-tauri/|package\.json|vite\.config\.ts|tailwind\.config\.js|postcss\.config\.js|tsconfig|index\.html|assets/|installer/)'; then
+          if echo "$CHANGED" | grep -Eq '^(src/|public/|src-tauri/|package\.json|vite\.config\.ts|tailwind\.config\.js|postcss\.config\.js|tsconfig|index\.html|assets/|installer/|\.github/workflows/)'; then
             WIN="true"
           fi
           if echo "$CHANGED" | grep -Eq '^android/'; then
@@ -128,8 +128,15 @@ jobs:
 
           $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
           if (-not (Test-Path $makensis)) {
-            $makensis = "makensis.exe"
+            choco install nsis -y --no-progress
           }
+          if (-not (Test-Path $makensis)) {
+            $makensis = "C:\Program Files\NSIS\makensis.exe"
+          }
+          if (-not (Test-Path $makensis)) {
+            $makensis = (Get-Command makensis.exe -ErrorAction Stop).Source
+          }
+
           & $makensis "/DVERSION=$ver" "/DEXE_PATH=..\src-tauri\target\release\LanGuard.exe" "/DOUT_FILE=..\dist-win\LanGuard-Windows-v$ver-Setup.exe" "installer\languard.nsi"
           if ($LASTEXITCODE -ne 0) {
             throw "NSIS installer build failed with exit code $LASTEXITCODE"
