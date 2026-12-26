@@ -30,7 +30,7 @@ import java.net.Socket
 data class SelfShareState(
     val running: Boolean = false,
     val url: String? = null,
-    val filename: String = "LanGuard-Drop-v1.7.0.apk",
+    val filename: String = "LanGuard-Drop-v$APP_VERSION.apk",
     val sizeBytes: Long = 0L
 )
 
@@ -40,7 +40,7 @@ class SelfShareServer(
 ) {
     companion object {
         const val SELF_SHARE_PORT = 45458
-        const val APK_DOWNLOAD_NAME = "LanGuard-Drop-v1.7.0.apk"
+        const val APK_DOWNLOAD_NAME = "LanGuard-Drop-v$APP_VERSION.apk"
 
         fun generateQrBitmap(content: String, sizePx: Int = 512): Bitmap? {
             return try {
@@ -89,7 +89,7 @@ class SelfShareServer(
                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "application/vnd.android.package-archive"
                     putExtra(Intent.EXTRA_STREAM, uri)
-                    putExtra(Intent.EXTRA_SUBJECT, "LanGuard Drop v1.7.0")
+                    putExtra(Intent.EXTRA_SUBJECT, "LanGuard Drop v$APP_VERSION")
                     putExtra(Intent.EXTRA_TEXT, "Install LanGuard Drop for offline LAN file sharing.")
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
@@ -199,7 +199,7 @@ class SelfShareServer(
                     <head>
                       <meta charset="utf-8" />
                       <meta name="viewport" content="width=device-width, initial-scale=1" />
-                      <title>LanGuard Drop v1.7.0 — Direct LAN Download</title>
+                      <title>LanGuard Drop v$APP_VERSION — Direct LAN Download</title>
                       <style>
                         body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #090d16; color: #f8fafc; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; }
                         .card { max-width: 420px; width: 100%; background: #111827; border: 1px solid #1f2937; border-radius: 20px; padding: 28px 24px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,0.45); }
@@ -214,7 +214,7 @@ class SelfShareServer(
                     <body>
                       <div class="card">
                         <div class="badge">0 B Internet • Local Wi-Fi Transfer</div>
-                        <h1>LanGuard Drop v1.7.0</h1>
+                        <h1>LanGuard Drop v$APP_VERSION</h1>
                         <p>Download the Android app directly from this device over your local Wi-Fi network.</p>
                         <a class="btn" href="/download/LanGuard-Drop.apk">Download APK ($sizeLabel)</a>
                         <div class="meta">$APK_DOWNLOAD_NAME</div>

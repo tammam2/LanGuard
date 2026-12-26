@@ -75,7 +75,7 @@ pub async fn check_for_updates(state: &AppState, silent: bool) -> Result<Option<
         let mut s = state.inner.write().await;
         s.update.checking = false;
         if !silent {
-            s.update.error = Some(format!("GitHub API returned HTTP {}", code));
+            s.update.error = Some(if code.as_u16() == 404 { "HTTP 404: Repo is private or no release published yet.".to_string() } else { format!("GitHub API returned HTTP {}", code) });
             s.update.status_msg = None;
         }
         state.emit_ui(UiEvent::StateChanged);

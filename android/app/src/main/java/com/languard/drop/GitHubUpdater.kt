@@ -55,7 +55,7 @@ object GitHubUpdater {
             if (code !in 200..299) {
                 _state.value = _state.value.copy(
                     checking = false,
-                    error = if (!silent) "GitHub returned HTTP $code" else null
+                    error = if (!silent) (if (code == 404) "HTTP 404: Repo is private or no release published yet." else "GitHub returned HTTP $code") else null
                 )
                 return@withContext
             }

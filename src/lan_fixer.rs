@@ -737,7 +737,7 @@ pub async fn apply_local_policy_now(state: &AppState, policy: InternetPolicy) ->
                 InternetPolicy::TimedPeek { until_unix: u } if u == until_unix
             );
             if still_peeking {
-                let _ = apply_local_policy_now(&st_clone, InternetPolicy::BlockAll).await;
+                let _ = Box::pin(apply_local_policy_now(&st_clone, InternetPolicy::BlockAll)).await;
                 st_clone.emit_ui(UiEvent::Toast {
                     message: "Smart Auth Peek ended — Internet Data Block re-engaged.".to_string(),
                     is_error: false,
