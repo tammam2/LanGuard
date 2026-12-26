@@ -113,6 +113,8 @@ pub struct TrafficStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileTransferProgress {
     pub transfer_id: String,
+    pub batch_id: Option<String>,
+    pub batch_total: Option<u64>,
     pub filename: String,
     pub is_folder: bool,
     pub is_text: bool,
@@ -133,6 +135,8 @@ pub struct FileTransferProgress {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingIncomingTransfer {
     pub transfer_id: String,
+    pub batch_id: Option<String>,
+    pub batch_total: Option<u64>,
     pub filename: String,
     pub is_folder: bool,
     pub total_bytes: u64,
@@ -151,6 +155,14 @@ pub struct HotspotStatus {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SelfShareStatus {
+    pub active: bool,
+    pub url: String,
+    pub port: u16,
+    pub filename: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSnapshot {
     pub peer_id: String,
@@ -167,6 +179,7 @@ pub struct AppSnapshot {
     pub blocked_apps: Vec<BlockedAppEvent>,
     pub traffic: TrafficStats,
     pub hotspot: HotspotStatus,
+    pub self_share: SelfShareStatus,
     pub pending_incoming: Vec<PendingIncomingTransfer>,
     pub settings: AppSettings,
     pub effective_drops_folder: String,

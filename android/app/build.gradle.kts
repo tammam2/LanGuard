@@ -12,15 +12,24 @@ android {
         applicationId = "com.languard.drop"
         minSdk = 26
         targetSdk = 35
-        versionCode = 140
-        versionName = "1.4.0"
+        versionCode = 150
+        versionName = "1.5.0"
+    }
+
+    signingConfigs {
+        create("release") {
+            storeFile = file("languard-release.jks")
+            storePassword = "languard2026"
+            keyAlias = "languard"
+            keyPassword = "languard2026"
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Sign with debug key so users can sideload directly from GitHub Releases
-            signingConfig = signingConfigs.getByName("debug")
+            // Persistent release keystore so future APKs update smoothly in-place without uninstalling
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -55,4 +64,5 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("com.google.zxing:core:3.5.3")
 }

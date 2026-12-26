@@ -21,6 +21,10 @@ const CHUNK_SIZE: usize = 256 * 1024; // 256 KB chunks for high-speed game folde
 #[derive(Debug, Serialize, Deserialize)]
 struct DropHeader {
     transfer_id: String,
+    #[serde(default)]
+    batch_id: Option<String>,
+    #[serde(default)]
+    batch_total: Option<u64>,
     #[serde(default = "default_kind")]
     kind: String, // "file" | "folder" | "text"
     filename: String,
@@ -231,6 +235,8 @@ async fn handle_incoming_drop(
         let preview: String = text.chars().take(60).collect();
         let item = FileTransferProgress {
             transfer_id: header.transfer_id,
+            batch_id: None,
+            batch_total: None,
             filename: if preview.is_empty() {
                 "Text Clip".to_string()
             } else {
@@ -260,16 +266,25 @@ async fn handle_incoming_drop(
     let settings = state.inner.read().await.settings.clone();
     let base_drops_dir = state.effective_drops_dir().await;
 
-    // Receive Policy evaluation
-    let auto_accepted = match settings.receive_policy.as_str() {
-        "auto_all" => true,
-        _ => {
-            let now = Utc::now().timestamp();
-            let mut map = state.auto_accept_ips.lock().await;
-            map.retain(|_, exp| *exp > now);
-            map.contains_key(&peer_ip)
-        }
+    // Receive Policy + Batch auto-accept evaluation
+    let now = Utc::now().timestamp();
+    let batch_already_accepted = if let Some(ref bid) = header.batch_id {
+        let mut bmap = state.accepted_batches.lock().await;
+        bmap.retain(|_, exp| *exp > now);
+        bmap.contains_key(bid)
+    } else {
+        false
     };
+
+    let auto_accepted = batch_already_accepted
+        || match settings.receive_policy.as_str() {
+            "auto_all" => true,
+            _ => {
+                let mut map = state.auto_accept_ips.lock().await;
+                map.retain(|_, exp| *exp > now);
+                map.contains_key(&peer_ip)
+            }
+        };
 
     let accepted = if auto_accepted {
         true
@@ -277,6 +292,8 @@ async fn handle_incoming_drop(
         let (tx, rx) = oneshot::channel::<bool>();
         let pending = PendingIncomingTransfer {
             transfer_id: header.transfer_id.clone(),
+            batch_id: header.batch_id.clone(),
+            batch_total: header.batch_total,
             filename: safe_root.clone(),
             is_folder,
             total_bytes: header.size,
@@ -313,6 +330,15 @@ async fn handle_incoming_drop(
                 .pending_incoming
                 .retain(|p| p.transfer_id != header.transfer_id);
         }
+        if decision {
+            if let Some(ref bid) = header.batch_id {
+                state
+                    .accepted_batches
+                    .lock()
+                    .await
+                    .insert(bid.clone(), Utc::now().timestamp() + 900);
+            }
+        }
         decision
     };
 
@@ -327,6 +353,8 @@ async fn handle_incoming_drop(
     if !accepted {
         let rejected = FileTransferProgress {
             transfer_id: header.transfer_id.clone(),
+            batch_id: header.batch_id.clone(),
+            batch_total: header.batch_total,
             filename: safe_root,
             is_folder,
             is_text: false,
@@ -369,6 +397,8 @@ async fn handle_incoming_drop(
 
     let mut progress = FileTransferProgress {
         transfer_id: header.transfer_id.clone(),
+        batch_id: header.batch_id.clone(),
+        batch_total: header.batch_total,
         filename: safe_root.clone(),
         is_folder,
         is_text: false,
@@ -511,6 +541,8 @@ pub async fn send_text_to_peer(
 
     let header = DropHeader {
         transfer_id: transfer_id.clone(),
+        batch_id: None,
+        batch_total: None,
         kind: "text".to_string(),
         filename: preview.clone(),
         size: total_bytes,
@@ -527,6 +559,8 @@ pub async fn send_text_to_peer(
 
     let item = FileTransferProgress {
         transfer_id,
+        batch_id: None,
+        batch_total: None,
         filename: preview,
         is_folder: false,
         is_text: true,
@@ -547,14 +581,74 @@ pub async fn send_text_to_peer(
     Ok(item)
 }
 
-/// Send either a single file OR an entire folder (recursively, without zipping!)
-/// directly over LAN TCP to a peer, with live speed/ETA and cancel support.
+/// Send multiple files or folders as a single grouped batch over LAN TCP.
+pub async fn send_paths_to_peer(
+    state: AppState,
+    app: AppHandle,
+    peer_ip: String,
+    peer_name: String,
+    paths: Vec<String>,
+) -> Result<Vec<FileTransferProgress>> {
+    let clean_paths: Vec<String> = paths
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if clean_paths.is_empty() {
+        anyhow::bail!("No files or folders selected.");
+    }
+    let is_batch = clean_paths.len() > 1;
+    let batch_id = if is_batch {
+        Some(Uuid::new_v4().to_string())
+    } else {
+        None
+    };
+    let batch_total = if is_batch {
+        Some(clean_paths.len() as u64)
+    } else {
+        None
+    };
+
+    let mut results = Vec::new();
+    for p in clean_paths {
+        let res = send_path_with_batch(
+            state.clone(),
+            app.clone(),
+            peer_ip.clone(),
+            peer_name.clone(),
+            p,
+            batch_id.clone(),
+            batch_total,
+        )
+        .await?;
+        let rejected = res.status == "rejected" || res.status == "cancelled";
+        results.push(res);
+        if rejected {
+            break;
+        }
+    }
+    Ok(results)
+}
+
+/// Send either a single file OR an entire folder (recursively, without zipping!).
 pub async fn send_path_to_peer(
     state: AppState,
     app: AppHandle,
     peer_ip: String,
     peer_name: String,
     target_path: String,
+) -> Result<FileTransferProgress> {
+    send_path_with_batch(state, app, peer_ip, peer_name, target_path, None, None).await
+}
+
+async fn send_path_with_batch(
+    state: AppState,
+    app: AppHandle,
+    peer_ip: String,
+    peer_name: String,
+    target_path: String,
+    batch_id: Option<String>,
+    batch_total: Option<u64>,
 ) -> Result<FileTransferProgress> {
     let path = PathBuf::from(target_path.trim());
     let meta = tokio::fs::metadata(&path).await?;
@@ -596,6 +690,8 @@ pub async fn send_path_to_peer(
 
     let mut progress = FileTransferProgress {
         transfer_id: transfer_id.clone(),
+        batch_id: batch_id.clone(),
+        batch_total,
         filename: root_name.clone(),
         is_folder,
         is_text: false,
@@ -620,6 +716,8 @@ pub async fn send_path_to_peer(
 
     let header = DropHeader {
         transfer_id: transfer_id.clone(),
+        batch_id,
+        batch_total,
         kind: if is_folder {
             "folder".to_string()
         } else {
@@ -766,8 +864,8 @@ async fn upsert_transfer(state: &AppState, app: &AppHandle, item: FileTransferPr
             *existing = item.clone();
         } else {
             s.transfers.insert(0, item.clone());
-            if s.transfers.len() > 60 {
-                s.transfers.truncate(60);
+            if s.transfers.len() > 200 {
+                s.transfers.truncate(200);
             }
         }
     }

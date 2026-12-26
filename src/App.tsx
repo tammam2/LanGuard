@@ -1,12 +1,17 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import QRCode from "qrcode";
 import {
   Activity,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clipboard,
   Copy,
   ExternalLink,
   File,
+  Files,
   Folder,
   FolderOpen,
   Gamepad2,
@@ -15,18 +20,21 @@ import {
   Lock,
   Network,
   Plus,
+  QrCode,
   Radio,
   RefreshCw,
   RotateCcw,
   Save,
   Send,
   Settings,
+  Share2,
   Shield,
   ShieldAlert,
   ShieldCheck,
   Terminal,
   Trash2,
   Unlock,
+  UploadCloud,
   Wifi,
   Wrench,
   X,
@@ -46,7 +54,57 @@ import type {
 } from "./types";
 
 type TabId = "lobby" | "games" | "fixer" | "files" | "settings";
-type TransferFilter = "all" | "receive" | "send";
+type TransferFilter = "all" | "receive" | "send" | "text";
+
+type DisplayTransferEntry =
+  | { kind: "single"; item: FileTransferProgress }
+  | {
+      kind: "batch";
+      batchKey: string;
+      batchId: string;
+      direction: string;
+      peerName: string;
+      peerIp: string;
+      items: FileTransferProgress[];
+      totalExpected: number;
+    };
+
+function groupTransfersForDisplay(list: FileTransferProgress[]): DisplayTransferEntry[] {
+  const result: DisplayTransferEntry[] = [];
+  const batchMap = new Map<string, Extract<DisplayTransferEntry, { kind: "batch" }>>();
+
+  for (const item of list) {
+    if (item.batch_id && !item.is_text) {
+      const key = `${item.direction}:${item.batch_id}`;
+      const existing = batchMap.get(key);
+      if (existing) {
+        existing.items.push(item);
+      } else {
+        const entry: Extract<DisplayTransferEntry, { kind: "batch" }> = {
+          kind: "batch",
+          batchKey: key,
+          batchId: item.batch_id,
+          direction: item.direction,
+          peerName: item.peer_name,
+          peerIp: item.peer_ip,
+          items: [item],
+          totalExpected: item.batch_total ?? 1,
+        };
+        batchMap.set(key, entry);
+        result.push(entry);
+      }
+    } else {
+      result.push({ kind: "single", item });
+    }
+  }
+
+  return result.map((entry) => {
+    if (entry.kind === "batch" && entry.items.length === 1 && entry.totalExpected <= 1) {
+      return { kind: "single", item: entry.items[0] };
+    }
+    return entry;
+  });
+}
 
 function formatBytesPerSec(bps: number): string {
   if (bps < 1024) return `${bps} B/s`;
@@ -73,8 +131,12 @@ function formatEta(secs?: number | null): string {
 
 function isHttpUrl(text?: string | null): boolean {
   if (!text) return false;
-  const trimmed = text.trim();
-  return /^https?:\/\/\S+$/i.test(trimmed);
+  return /^https?:\/\/\S+$/i.test(text.trim());
+}
+
+function pathLeaf(p: string): string {
+  const parts = p.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts[parts.length - 1] || p;
 }
 
 export default function App() {
@@ -87,6 +149,9 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [sendingDrop, setSendingDrop] = useState(false);
   const [sendingText, setSendingText] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [expandedBatches, setExpandedBatches] = useState<Record<string, boolean>>({});
+  const [selfShareQr, setSelfShareQr] = useState<string | null>(null);
   const [toast, setToast] = useState<{ kind: "info" | "warn" | "ok"; text: string } | null>(null);
   const [smartAuthPrompt, setSmartAuthPrompt] = useState<BlockedAppEvent | null>(null);
 
@@ -108,11 +173,10 @@ export default function App() {
   const [hotspotBand, setHotspotBand] = useState<"auto" | "2.4ghz" | "5ghz">("auto");
 
   const [dropPeerIp, setDropPeerIp] = useState("");
-  const [dropFilePath, setDropFilePath] = useState("");
-  const [dropIsFolder, setDropIsFolder] = useState(false);
+  const [dropPaths, setDropPaths] = useState<string[]>([]);
   const [dropText, setDropText] = useState("");
 
-  // Settings form state
+  // Settings form state — useRef prevents 1.5s poll from overwriting while typing!
   const [settingsDraft, setSettingsDraft] = useState<AppSettings>({
     device_name: "",
     receive_folder: null,
@@ -120,7 +184,7 @@ export default function App() {
     duplicate_policy: "auto_rename",
     auto_sort_subfolders: true,
   });
-  const [settingsInitialized, setSettingsInitialized] = useState(false);
+  const settingsInitializedRef = useRef(false);
   const [savingSettings, setSavingSettings] = useState(false);
 
   const notify = (text: string, kind: "info" | "warn" | "ok" = "info") => {
@@ -140,9 +204,9 @@ export default function App() {
       setSnap(s);
       setProfiles(p);
       setTransfers(t);
-      if (!settingsInitialized && s.settings) {
+      if (!settingsInitializedRef.current && s.settings) {
         setSettingsDraft(s.settings);
-        setSettingsInitialized(true);
+        settingsInitializedRef.current = true;
       }
     } catch (e) {
       console.error(e);
@@ -191,12 +255,50 @@ export default function App() {
       }),
     ];
 
+    // Native OS Drag-and-Drop (single file, multiple files, or whole folder)
+    const dragUnsub = getCurrentWebview().onDragDropEvent((event) => {
+      if (event.payload.type === "over" || event.payload.type === "enter") {
+        setIsDragging(true);
+      } else if (event.payload.type === "leave") {
+        setIsDragging(false);
+      } else if (event.payload.type === "drop") {
+        setIsDragging(false);
+        const paths = event.payload.paths;
+        if (paths && paths.length > 0) {
+          setDropPaths(paths);
+          setTab("files");
+          notify(
+            paths.length === 1
+              ? `Ready to send: ${pathLeaf(paths[0])}`
+              : `Ready to send ${paths.length} dropped items!`,
+            "ok"
+          );
+        }
+      }
+    });
+    unsubs.push(dragUnsub);
+
     return () => {
       window.clearInterval(timer);
       window.removeEventListener("click", closeCtx);
       unsubs.forEach((p) => p.then((u) => u()));
     };
   }, []);
+
+  // Generate QR code whenever self-share URL becomes active
+  useEffect(() => {
+    if (snap?.self_share.active && snap.self_share.url) {
+      QRCode.toDataURL(snap.self_share.url, {
+        width: 180,
+        margin: 1,
+        color: { dark: "#090d16", light: "#ffffff" },
+      })
+        .then(setSelfShareQr)
+        .catch(() => setSelfShareQr(null));
+    } else {
+      setSelfShareQr(null);
+    }
+  }, [snap?.self_share.active, snap?.self_share.url]);
 
   const copyText = (text: string, label: string) => {
     navigator.clipboard.writeText(text);
@@ -276,12 +378,11 @@ export default function App() {
     }
   };
 
-  const handlePickDropFile = async () => {
+  const handlePickDropFiles = async () => {
     try {
-      const p = await api.pickFile("Choose File to Send Over LAN", false);
-      if (p) {
-        setDropFilePath(p);
-        setDropIsFolder(false);
+      const picked = await api.pickFiles("Choose File(s) to Send Over LAN");
+      if (picked && picked.length > 0) {
+        setDropPaths(picked);
       }
     } catch (e) {
       notify(String(e), "warn");
@@ -292,11 +393,31 @@ export default function App() {
     try {
       const p = await api.pickFolder("Choose Game or Mod Folder to Send Over LAN");
       if (p) {
-        setDropFilePath(p);
-        setDropIsFolder(true);
+        setDropPaths([p]);
       }
     } catch (e) {
       notify(String(e), "warn");
+    }
+  };
+
+  const handleSendDrop = async () => {
+    if (!dropPeerIp || dropPaths.length === 0) return;
+    setSendingDrop(true);
+    try {
+      const peerName = snap?.peers.find((p) => p.ip === dropPeerIp)?.username || dropPeerIp;
+      if (dropPaths.length === 1) {
+        await api.sendFile(dropPeerIp, peerName, dropPaths[0]);
+        notify("Transfer finished!", "ok");
+      } else {
+        await api.sendFiles(dropPeerIp, peerName, dropPaths);
+        notify(`Batch transfer of ${dropPaths.length} items finished!`, "ok");
+      }
+      setDropPaths([]);
+      api.getTransfers().then(setTransfers);
+    } catch (e) {
+      notify(String(e), "warn");
+    } finally {
+      setSendingDrop(false);
     }
   };
 
@@ -308,6 +429,7 @@ export default function App() {
       const peerName = snap?.peers.find((p) => p.ip === dropPeerIp)?.username || dropPeerIp;
       await api.sendText(dropPeerIp, peerName, trimmed);
       setDropText("");
+      setTransferFilter("text");
       notify(`Sent text/link to ${peerName}`, "ok");
       api.getTransfers().then(setTransfers);
     } catch (e) {
@@ -385,6 +507,21 @@ export default function App() {
     }
   };
 
+  const handleToggleSelfShare = async () => {
+    try {
+      if (snap?.self_share.active) {
+        await api.stopSelfShare();
+        notify("Stopped local app sharing server.", "info");
+      } else {
+        const st = await api.startSelfShare();
+        notify(`App share live at ${st.url}`, "ok");
+      }
+      refreshAll();
+    } catch (e) {
+      notify(String(e), "warn");
+    }
+  };
+
   const handleRespondIncoming = async (
     req: PendingIncomingTransfer,
     accept: boolean,
@@ -410,17 +547,39 @@ export default function App() {
     }
   };
 
-  const receivedCount = transfers.filter((t) => t.direction === "receive").length;
-  const sentCount = transfers.filter((t) => t.direction === "send").length;
-  const visibleTransfers =
-    transferFilter === "all"
-      ? transfers
-      : transfers.filter((t) => t.direction === transferFilter);
+  // Separate Files vs Texts completely
+  const fileTransfers = transfers.filter((t) => !t.is_text);
+  const textTransfers = transfers.filter((t) => t.is_text);
+  const receivedFiles = fileTransfers.filter((t) => t.direction === "receive");
+  const sentFiles = fileTransfers.filter((t) => t.direction === "send");
 
+  const filteredList =
+    transferFilter === "text"
+      ? textTransfers
+      : transferFilter === "receive"
+      ? receivedFiles
+      : transferFilter === "send"
+      ? sentFiles
+      : fileTransfers;
+
+  const displayEntries = groupTransfersForDisplay(filteredList);
   const activeIncoming = snap?.pending_incoming?.[0] ?? null;
 
   return (
-    <div className="flex flex-col h-screen bg-surface-950 text-slate-100">
+    <div className="flex flex-col h-screen bg-surface-950 text-slate-100 relative">
+      {/* FULL-WINDOW DRAG & DROP OVERLAY */}
+      {isDragging && (
+        <div className="fixed inset-0 z-50 bg-emerald-950/85 backdrop-blur-sm border-4 border-dashed border-emerald-400 flex flex-col items-center justify-center gap-3 pointer-events-none">
+          <div className="w-16 h-16 rounded-2xl bg-emerald-500/20 border border-emerald-400/60 flex items-center justify-center">
+            <UploadCloud className="w-9 h-9 text-emerald-300" />
+          </div>
+          <div className="text-xl font-bold text-white">Drop Files or Folder to Send Over LAN</div>
+          <div className="text-xs text-emerald-200">
+            Single files, multiple images, or an entire game folder — ready to send immediately
+          </div>
+        </div>
+      )}
+
       {/* TOP BAR */}
       <header className="flex items-center justify-between px-4 py-2.5 bg-surface-900 border-b border-surface-700 gap-3">
         <div className="flex items-center gap-3">
@@ -540,12 +699,7 @@ export default function App() {
             return (
               <button
                 key={item.id}
-                onClick={() => {
-                  if (item.id === "settings" && snap?.settings) {
-                    setSettingsDraft(snap.settings);
-                  }
-                  setTab(item.id);
-                }}
+                onClick={() => setTab(item.id)}
                 className={`flex items-center justify-between px-3 py-2.5 rounded-lg text-xs font-medium transition ${
                   active
                     ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
@@ -1171,7 +1325,7 @@ export default function App() {
                 <div>
                   <h2 className="text-lg font-bold text-white">LAN File, Folder &amp; Clipboard Drop</h2>
                   <p className="text-xs text-slate-400">
-                    Stream files, whole game folders, or instant text/links directly to PCs or Android phones over LAN — 0 B internet used.
+                    Drag &amp; drop files or folders anywhere into this window, or pick them below — 0 B internet used.
                   </p>
                 </div>
                 <button
@@ -1206,54 +1360,78 @@ export default function App() {
                   />
                 </div>
 
-                {/* File / Folder Row */}
+                {/* File / Multi-File / Folder Row + Drag-and-Drop Queue */}
                 <div className="flex flex-wrap items-center gap-2">
                   <button
-                    onClick={handlePickDropFile}
+                    onClick={handlePickDropFiles}
                     className="px-3 py-2 rounded-lg bg-surface-800 hover:bg-surface-700 border border-surface-600 text-xs text-slate-200 font-semibold flex items-center gap-1.5"
                   >
-                    <File className="w-3.5 h-3.5 text-sky-400" /> Pick File
+                    <Files className="w-3.5 h-3.5 text-sky-400" /> Pick File(s)
                   </button>
                   <button
                     onClick={handlePickDropFolder}
                     className="px-3 py-2 rounded-lg bg-surface-800 hover:bg-surface-700 border border-surface-600 text-xs text-slate-200 font-semibold flex items-center gap-1.5"
                   >
-                    <Folder className="w-3.5 h-3.5 text-amber-400" /> Pick Folder (Game)
+                    <Folder className="w-3.5 h-3.5 text-amber-400" /> Pick Folder
                   </button>
                   <input
-                    value={dropFilePath}
-                    onChange={(e) => setDropFilePath(e.target.value)}
-                    placeholder="Selected file or game folder path..."
+                    value={
+                      dropPaths.length === 0
+                        ? ""
+                        : dropPaths.length === 1
+                        ? dropPaths[0]
+                        : `${dropPaths.length} items ready: ${dropPaths.map(pathLeaf).slice(0, 3).join(", ")}${dropPaths.length > 3 ? "..." : ""}`
+                    }
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setDropPaths(v ? [v] : []);
+                    }}
+                    placeholder="Drag & drop files/folders here, or paste a path..."
                     className="flex-1 min-w-[220px] px-3 py-2 rounded-lg bg-surface-950 border border-surface-700 text-xs text-white"
                   />
+                  {dropPaths.length > 0 && (
+                    <button
+                      onClick={() => setDropPaths([])}
+                      title="Clear selection"
+                      className="p-2 rounded-lg bg-surface-800 hover:bg-surface-700 border border-surface-600 text-slate-400 hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   <button
-                    disabled={sendingDrop || !dropPeerIp || !dropFilePath}
-                    onClick={async () => {
-                      if (!dropPeerIp || !dropFilePath) return;
-                      setSendingDrop(true);
-                      try {
-                        const peerName =
-                          snap?.peers.find((p) => p.ip === dropPeerIp)?.username || dropPeerIp;
-                        await api.sendFile(dropPeerIp, peerName, dropFilePath);
-                        notify(
-                          dropIsFolder
-                            ? "Folder transfer finished!"
-                            : "File transfer finished!",
-                          "ok"
-                        );
-                        api.getTransfers().then(setTransfers);
-                      } catch (e) {
-                        notify(String(e), "warn");
-                      } finally {
-                        setSendingDrop(false);
-                      }
-                    }}
+                    disabled={sendingDrop || !dropPeerIp || dropPaths.length === 0}
+                    onClick={handleSendDrop}
                     className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
                   >
                     <Send className="w-3.5 h-3.5" />
-                    {sendingDrop ? "Sending..." : "Send Over LAN"}
+                    {sendingDrop
+                      ? "Sending..."
+                      : dropPaths.length > 1
+                      ? `Send ${dropPaths.length} Items`
+                      : "Send Over LAN"}
                   </button>
                 </div>
+
+                {/* Queued Multi-File Chips */}
+                {dropPaths.length > 1 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {dropPaths.map((p, idx) => (
+                      <span
+                        key={`${p}-${idx}`}
+                        className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-surface-800 border border-surface-600 text-[11px] text-slate-200"
+                      >
+                        <File className="w-3 h-3 text-sky-400" />
+                        <span className="max-w-[180px] truncate">{pathLeaf(p)}</span>
+                        <button
+                          onClick={() => setDropPaths((prev) => prev.filter((_, i) => i !== idx))}
+                          className="text-slate-400 hover:text-rose-400"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
 
                 {/* Text / Link Clipboard Drop Row */}
                 <div className="pt-2 border-t border-surface-800 flex items-center gap-2">
@@ -1287,14 +1465,15 @@ export default function App() {
                 </div>
               </div>
 
-              {/* SENT / RECEIVED / ALL TABS + CLEAR HISTORY */}
+              {/* ALL FILES / RECEIVED / SENT / TEXTS TABS + CLEAR HISTORY */}
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   {(
                     [
-                      { id: "all", label: `All (${transfers.length})` },
-                      { id: "receive", label: `Received (${receivedCount})` },
-                      { id: "send", label: `Sent (${sentCount})` },
+                      { id: "all", label: `All Files (${fileTransfers.length})` },
+                      { id: "receive", label: `Received (${receivedFiles.length})` },
+                      { id: "send", label: `Sent (${sentFiles.length})` },
+                      { id: "text", label: `Texts (${textTransfers.length})` },
                     ] as const
                   ).map((t) => (
                     <button
@@ -1302,7 +1481,9 @@ export default function App() {
                       onClick={() => setTransferFilter(t.id)}
                       className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
                         transferFilter === t.id
-                          ? "bg-emerald-500/20 border-emerald-500/50 text-emerald-300"
+                          ? t.id === "text"
+                            ? "bg-violet-500/20 border-violet-500/50 text-violet-300"
+                            : "bg-emerald-500/20 border-emerald-500/50 text-emerald-300"
                           : "bg-surface-900 border-surface-700 text-slate-400 hover:text-white"
                       }`}
                     >
@@ -1321,12 +1502,156 @@ export default function App() {
               </div>
 
               <div className="space-y-2">
-                {visibleTransfers.length === 0 ? (
+                {displayEntries.length === 0 ? (
                   <div className="p-6 rounded-xl bg-surface-900 border border-surface-700 text-center text-xs text-slate-400">
-                    No {transferFilter === "all" ? "" : transferFilter === "receive" ? "received " : "sent "}transfers yet.
+                    {transferFilter === "text"
+                      ? "No text or link drops yet."
+                      : `No ${transferFilter === "all" ? "" : transferFilter === "receive" ? "received " : "sent "}file transfers yet.`}
                   </div>
                 ) : (
-                  visibleTransfers.map((t) => {
+                  displayEntries.map((entry) => {
+                    if (entry.kind === "batch") {
+                      const isExpanded = !!expandedBatches[entry.batchKey];
+                      const isRecv = entry.direction === "receive";
+                      const totalBytes = entry.items.reduce((acc, x) => acc + x.total_bytes, 0);
+                      const doneBytes = entry.items.reduce((acc, x) => acc + x.bytes_transferred, 0);
+                      const completedCount = entry.items.filter((x) => x.status === "completed").length;
+                      const activeItem = entry.items.find(
+                        (x) => x.status === "transferring" || x.status === "connecting" || x.status === "waiting_approval"
+                      );
+                      const pct = totalBytes > 0 ? Math.min(100, Math.round((doneBytes / totalBytes) * 100)) : 100;
+                      const countLabel = Math.max(entry.items.length, entry.totalExpected);
+                      const firstFile = entry.items[entry.items.length - 1]?.filename ?? "Files";
+
+                      return (
+                        <div
+                          key={entry.batchKey}
+                          className="rounded-lg bg-surface-900 border border-surface-700 overflow-hidden text-xs"
+                        >
+                          <div
+                            onClick={() =>
+                              setExpandedBatches((prev) => ({
+                                ...prev,
+                                [entry.batchKey]: !prev[entry.batchKey],
+                              }))
+                            }
+                            className="p-3 cursor-pointer hover:bg-surface-800/50 transition space-y-2"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-white flex items-center gap-2 min-w-0">
+                                {isExpanded ? (
+                                  <ChevronDown className="w-4 h-4 text-emerald-400 shrink-0" />
+                                ) : (
+                                  <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                                )}
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                                    isRecv
+                                      ? "bg-sky-500/20 text-sky-300 border border-sky-500/30"
+                                      : "bg-indigo-500/20 text-indigo-300 border border-indigo-500/30"
+                                  }`}
+                                >
+                                  {isRecv ? "RECEIVED" : "SENT"}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-bold shrink-0">
+                                  {countLabel} FILES
+                                </span>
+                                <span className="truncate text-slate-200">
+                                  {firstFile} + {countLabel - 1} more
+                                </span>
+                              </span>
+                              <div className="flex items-center gap-2 shrink-0">
+                                {activeItem && activeItem.speed_bps > 0 && (
+                                  <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono text-[11px]">
+                                    {formatBytesPerSec(activeItem.speed_bps)}
+                                    {formatEta(activeItem.eta_secs)
+                                      ? ` • ${formatEta(activeItem.eta_secs)}`
+                                      : ""}
+                                  </span>
+                                )}
+                                <span className="text-slate-400 font-mono">
+                                  {formatBytes(doneBytes)} / {formatBytes(totalBytes)} ({pct}%)
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="w-full h-1.5 rounded-full bg-surface-800 overflow-hidden">
+                              <div
+                                className="h-full bg-emerald-500 transition-all"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+
+                            <div className="text-[11px] text-slate-400 flex justify-between items-center">
+                              <span>
+                                <span className="text-slate-300 font-medium">
+                                  {isRecv ? "From:" : "To:"} {entry.peerName}
+                                </span>{" "}
+                                <span className="font-mono text-slate-500">({entry.peerIp})</span> •{" "}
+                                <span className="text-emerald-400/90">
+                                  Click to {isExpanded ? "collapse" : `view all ${entry.items.length} files`}
+                                </span>
+                              </span>
+                              <span className="uppercase font-semibold text-emerald-400">
+                                {completedCount}/{countLabel} DONE
+                              </span>
+                            </div>
+                          </div>
+
+                          {isExpanded && (
+                            <div className="border-t border-surface-800 bg-surface-950/70 divide-y divide-surface-800/80">
+                              {entry.items.map((child) => {
+                                const cpct =
+                                  child.total_bytes > 0
+                                    ? Math.min(100, Math.round((child.bytes_transferred / child.total_bytes) * 100))
+                                    : child.status === "completed"
+                                    ? 100
+                                    : 0;
+                                const childActive =
+                                  child.status === "transferring" ||
+                                  child.status === "connecting" ||
+                                  child.status === "waiting_approval";
+                                return (
+                                  <div
+                                    key={child.transfer_id}
+                                    className="px-4 py-2 flex items-center justify-between gap-2 text-[11px]"
+                                  >
+                                    <span className="flex items-center gap-2 min-w-0 text-slate-200">
+                                      <File className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                                      <span className="truncate">{child.filename}</span>
+                                    </span>
+                                    <div className="flex items-center gap-2 shrink-0">
+                                      <span className="font-mono text-slate-400">
+                                        {formatBytes(child.total_bytes)} ({cpct}%)
+                                      </span>
+                                      {childActive && (
+                                        <button
+                                          onClick={() => handleCancelTransfer(child.transfer_id)}
+                                          className="px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30"
+                                        >
+                                          Cancel
+                                        </button>
+                                      )}
+                                      {isRecv && child.status === "completed" && child.saved_path && (
+                                        <button
+                                          onClick={() => api.openFilePath(child.saved_path!)}
+                                          className="px-2 py-0.5 rounded bg-sky-600/25 hover:bg-sky-600/40 text-sky-300 border border-sky-500/30 flex items-center gap-1"
+                                        >
+                                          <ExternalLink className="w-3 h-3" /> Open
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    }
+
+                    // Single transfer or text card
+                    const t = entry.item;
                     const pct =
                       t.total_bytes > 0
                         ? Math.min(100, Math.round((t.bytes_transferred / t.total_bytes) * 100))
@@ -1353,6 +1678,7 @@ export default function App() {
                         ? "bg-amber-500"
                         : "bg-emerald-500";
                     const etaLabel = formatEta(t.eta_secs);
+
                     return (
                       <div
                         key={t.transfer_id}
@@ -1400,6 +1726,14 @@ export default function App() {
                                 className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 border border-rose-500/40 text-rose-300 text-[11px] font-semibold flex items-center gap-1"
                               >
                                 <XCircle className="w-3 h-3" /> Cancel
+                              </button>
+                            )}
+                            {isRecv && !t.is_text && t.status === "completed" && t.saved_path && (
+                              <button
+                                onClick={() => api.openFilePath(t.saved_path!)}
+                                className="px-2 py-0.5 rounded bg-sky-600/25 hover:bg-sky-600/40 border border-sky-500/30 text-sky-300 text-[11px] font-semibold flex items-center gap-1"
+                              >
+                                <ExternalLink className="w-3 h-3" /> Open
                               </button>
                             )}
                           </div>
@@ -1466,7 +1800,7 @@ export default function App() {
                     <Settings className="w-5 h-5 text-emerald-400" /> LanGuard Settings
                   </h2>
                   <p className="text-xs text-slate-400">
-                    Customize your device name, receive folder, confirmation policy, duplicate handling, and auto-sorting.
+                    Customize your device name, receive folder, confirmation policy, auto-sorting, and share LanGuard over LAN.
                   </p>
                 </div>
                 <button
@@ -1525,6 +1859,61 @@ export default function App() {
                     <RotateCcw className="w-3.5 h-3.5" /> Reset
                   </button>
                 </div>
+              </div>
+
+              {/* Share LanGuard Over LAN (Self-Share + QR Code) */}
+              <div className="p-4 rounded-xl bg-surface-900 border border-emerald-500/30 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-sm font-bold text-white flex items-center gap-2">
+                      <Share2 className="w-4 h-4 text-emerald-400" /> Share LanGuard App (0 B Internet)
+                    </div>
+                    <div className="text-xs text-slate-400 mt-0.5">
+                      Send LanGuard to a friend who doesn&apos;t have it yet — they scan the QR or open the local link in any browser.
+                    </div>
+                  </div>
+                  <button
+                    onClick={handleToggleSelfShare}
+                    className={`px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 transition ${
+                      snap?.self_share.active
+                        ? "bg-rose-600 hover:bg-rose-500 text-white"
+                        : "bg-emerald-600 hover:bg-emerald-500 text-white"
+                    }`}
+                  >
+                    <QrCode className="w-3.5 h-3.5" />
+                    {snap?.self_share.active ? "Stop Sharing" : "Start LAN Share"}
+                  </button>
+                </div>
+
+                {snap?.self_share.active && (
+                  <div className="p-3 rounded-xl bg-surface-950 border border-surface-700 flex items-center gap-4">
+                    {selfShareQr && (
+                      <img
+                        src={selfShareQr}
+                        alt="LanGuard LAN Share QR"
+                        className="w-32 h-32 rounded-lg bg-white p-1.5 shrink-0"
+                      />
+                    )}
+                    <div className="space-y-2 min-w-0 flex-1">
+                      <div className="text-xs font-semibold text-emerald-300">
+                        Live on Local Wi-Fi / LAN
+                      </div>
+                      <div className="px-3 py-1.5 rounded bg-surface-900 border border-surface-700 font-mono text-xs text-white truncate">
+                        {snap.self_share.url}
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Open this link on another PC on the same Wi-Fi/hotspot to download{" "}
+                        <code className="text-slate-200">{snap.self_share.filename}</code> directly with zero internet.
+                      </div>
+                      <button
+                        onClick={() => copyText(snap.self_share.url, "LAN Share URL")}
+                        className="px-3 py-1 rounded bg-surface-800 hover:bg-surface-700 border border-surface-600 text-[11px] text-slate-200 inline-flex items-center gap-1.5"
+                      >
+                        <Copy className="w-3 h-3 text-emerald-400" /> Copy Share Link
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Receive Policy */}
@@ -1654,6 +2043,10 @@ export default function App() {
                   </button>
                 </div>
               </div>
+
+              <div className="pt-2 text-center text-[11px] text-slate-500/70 select-none">
+                LanGuard v1.5.0 • by Tammam Jahjah
+              </div>
             </div>
           )}
         </main>
@@ -1680,8 +2073,9 @@ export default function App() {
           </span>
         </div>
         <div className="flex items-center gap-3 text-slate-400">
-          <span className="text-emerald-400">● Dead-Man&apos;s Switch: Armed (Dynamic WFP + SSID Guard)</span>
-          <span>v1.4.0</span>
+          <span className="text-emerald-400">● Dead-Man&apos;s Switch: Armed</span>
+          <span className="text-slate-500/70 select-none">by Tammam Jahjah</span>
+          <span>v1.5.0</span>
         </div>
       </footer>
 
@@ -1708,11 +2102,17 @@ export default function App() {
 
             <div className="p-3 rounded-xl bg-surface-950 border border-surface-700 space-y-1">
               <div className="text-sm font-semibold text-white break-all">
-                {activeIncoming.filename}
+                {activeIncoming.batch_total && activeIncoming.batch_total > 1
+                  ? `${activeIncoming.filename} (+ ${activeIncoming.batch_total - 1} more files)`
+                  : activeIncoming.filename}
               </div>
               <div className="text-xs text-slate-400 font-mono">
                 {formatBytes(activeIncoming.total_bytes)}
-                {activeIncoming.is_folder ? ` • Folder (${activeIncoming.file_count} files)` : " • File"}
+                {activeIncoming.is_folder
+                  ? ` • Folder (${activeIncoming.file_count} files)`
+                  : activeIncoming.batch_total && activeIncoming.batch_total > 1
+                  ? ` • Batch of ${activeIncoming.batch_total} files`
+                  : " • File"}
               </div>
             </div>
 

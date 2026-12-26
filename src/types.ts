@@ -92,6 +92,8 @@ export interface TrafficStats {
 
 export interface FileTransferProgress {
   transfer_id: string;
+  batch_id?: string | null;
+  batch_total?: number | null;
   filename: string;
   is_folder: boolean;
   is_text: boolean;
@@ -111,6 +113,8 @@ export interface FileTransferProgress {
 
 export interface PendingIncomingTransfer {
   transfer_id: string;
+  batch_id?: string | null;
+  batch_total?: number | null;
   filename: string;
   is_folder: boolean;
   total_bytes: number;
@@ -128,6 +132,13 @@ export interface HotspotStatus {
   message: string;
 }
 
+export interface SelfShareStatus {
+  active: boolean;
+  url: string;
+  port: number;
+  filename: string;
+}
+
 export interface AppSnapshot {
   peer_id: string;
   username: string;
@@ -143,6 +154,7 @@ export interface AppSnapshot {
   blocked_apps: BlockedAppEvent[];
   traffic: TrafficStats;
   hotspot: HotspotStatus;
+  self_share: SelfShareStatus;
   pending_incoming: PendingIncomingTransfer[];
   settings: AppSettings;
   effective_drops_folder: string;

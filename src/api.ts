@@ -6,6 +6,7 @@ import type {
   GameProfile,
   HotspotStatus,
   LanHealthReport,
+  SelfShareStatus,
 } from "./types";
 
 export const api = {
@@ -35,11 +36,17 @@ export const api = {
   startHotspot: (ssid: string, password: string, mode: string, band: string) =>
     invoke<HotspotStatus>("start_hotspot", { ssid, password, mode, band }),
   stopHotspot: () => invoke<HotspotStatus>("stop_hotspot"),
+  startSelfShare: () => invoke<SelfShareStatus>("start_self_share"),
+  stopSelfShare: () => invoke<SelfShareStatus>("stop_self_share"),
   openPingCmd: (ip: string) => invoke<void>("open_ping_cmd", { ip }),
   pickFile: (title?: string, exeOnly?: boolean) =>
     invoke<string | null>("pick_file", {
       title: title ?? null,
       exeOnly: exeOnly ?? false,
+    }),
+  pickFiles: (title?: string) =>
+    invoke<string[]>("pick_files", {
+      title: title ?? null,
     }),
   pickFolder: (title?: string) =>
     invoke<string | null>("pick_folder", {
@@ -47,6 +54,8 @@ export const api = {
     }),
   sendFile: (peerIp: string, peerName: string, filePath: string) =>
     invoke<FileTransferProgress>("send_file", { peerIp, peerName, filePath }),
+  sendFiles: (peerIp: string, peerName: string, filePaths: string[]) =>
+    invoke<FileTransferProgress[]>("send_files", { peerIp, peerName, filePaths }),
   sendText: (peerIp: string, peerName: string, text: string) =>
     invoke<FileTransferProgress>("send_text", { peerIp, peerName, text }),
   cancelTransfer: (transferId: string) =>
@@ -65,6 +74,7 @@ export const api = {
     }),
   getTransfers: () => invoke<FileTransferProgress[]>("get_transfers"),
   openDropsFolder: () => invoke<string>("open_drops_folder"),
+  openFilePath: (path: string) => invoke<void>("open_file_path", { path }),
   getProfiles: () => invoke<GameProfile[]>("get_profiles"),
   saveGameProfile: (
     name: string,

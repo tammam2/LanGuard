@@ -5,6 +5,7 @@ pub mod lan_fixer;
 pub mod models;
 pub mod offline_hotspot;
 pub mod profiles;
+pub mod self_share;
 pub mod settings;
 pub mod smart_auth;
 pub mod state;
@@ -67,16 +68,21 @@ pub fn run() {
             commands::toggle_broadcast_relay,
             commands::start_hotspot,
             commands::stop_hotspot,
+            commands::start_self_share,
+            commands::stop_self_share,
             commands::open_ping_cmd,
             commands::pick_file,
+            commands::pick_files,
             commands::pick_folder,
             commands::send_file,
+            commands::send_files,
             commands::send_text,
             commands::cancel_transfer,
             commands::clear_transfer_history,
             commands::respond_incoming_transfer,
             commands::get_transfers,
             commands::open_drops_folder,
+            commands::open_file_path,
             commands::get_profiles,
             commands::save_game_profile,
             commands::delete_game_profile,
@@ -89,6 +95,7 @@ pub fn run() {
             tauri::async_runtime::block_on(async {
                 cleanup_state.wfp.lock().await.shutdown();
                 let _ = offline_hotspot::stop_offline_hotspot(&cleanup_state).await;
+                let _ = self_share::stop_self_share_server(&cleanup_state).await;
                 let _ = lan_fixer::restore_network_snapshot().await;
             });
         }

@@ -1,4 +1,4 @@
-use crate::file_drop::{send_path_to_peer, send_text_to_peer};
+use crate::file_drop::{send_path_to_peer, send_paths_to_peer, send_text_to_peer};
 use crate::lan_discovery::{refresh_lobby_now, send_discovery_beacon_once};
 use crate::lan_fixer::{
     apply_local_policy, apply_local_policy_now, auto_fix_lan_issues, get_current_ssid,
@@ -7,6 +7,7 @@ use crate::lan_fixer::{
 use crate::models::*;
 use crate::offline_hotspot::{start_offline_hotspot, stop_offline_hotspot};
 use crate::profiles::save_profiles;
+use crate::self_share::{start_self_share_server, stop_self_share_server};
 use crate::settings::save_settings;
 use crate::state::AppState;
 use chrono::Utc;
@@ -241,6 +242,20 @@ pub async fn stop_hotspot(state: State<'_, AppState>) -> Result<HotspotStatus, S
 }
 
 #[tauri::command]
+pub async fn start_self_share(state: State<'_, AppState>) -> Result<SelfShareStatus, String> {
+    start_self_share_server(&state)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn stop_self_share(state: State<'_, AppState>) -> Result<SelfShareStatus, String> {
+    stop_self_share_server(&state)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn open_ping_cmd(state: State<'_, AppState>, ip: String) -> Result<(), String> {
     let valid_ip: std::net::Ipv4Addr = ip
         .trim()
@@ -285,6 +300,23 @@ pub async fn pick_file(
 }
 
 #[tauri::command]
+pub async fn pick_files(title: Option<String>) -> Result<Vec<String>, String> {
+    let dlg_title = title.unwrap_or_else(|| "Select Files to Send Over LAN".to_string());
+    let picked = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title(&dlg_title)
+            .pick_files()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect::<Vec<String>>()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(picked)
+}
+
+#[tauri::command]
 pub async fn pick_folder(title: Option<String>) -> Result<Option<String>, String> {
     let dlg_title = title.unwrap_or_else(|| "Select Folder".to_string());
     let picked = tokio::task::spawn_blocking(move || {
@@ -307,6 +339,19 @@ pub async fn send_file(
     file_path: String,
 ) -> Result<FileTransferProgress, String> {
     send_path_to_peer(state.inner().clone(), app, peer_ip, peer_name, file_path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn send_files(
+    state: State<'_, AppState>,
+    app: AppHandle,
+    peer_ip: String,
+    peer_name: String,
+    file_paths: Vec<String>,
+) -> Result<Vec<FileTransferProgress>, String> {
+    send_paths_to_peer(state.inner().clone(), app, peer_ip, peer_name, file_paths)
         .await
         .map_err(|e| e.to_string())
 }
@@ -391,6 +436,24 @@ pub async fn open_drops_folder(state: State<'_, AppState>) -> Result<String, Str
         let _ = std::process::Command::new("explorer").arg(&dir).spawn();
     }
     Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn open_file_path(path: String) -> Result<(), String> {
+    let clean = path.trim().to_string();
+    if clean.is_empty() {
+        return Err("Empty path".to_string());
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(&clean)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    let _ = clean;
+    Ok(())
 }
 
 #[tauri::command]

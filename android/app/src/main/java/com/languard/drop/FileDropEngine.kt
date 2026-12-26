@@ -58,6 +58,7 @@ class FileDropEngine(
 
     private val approvalChannels = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     private val autoAcceptUntilMs = ConcurrentHashMap<String, Long>()
+    private val acceptedBatches = ConcurrentHashMap<String, Long>()
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val activeSockets = ConcurrentHashMap<String, Socket>()
 
@@ -93,8 +94,13 @@ class FileDropEngine(
 
     fun respondToIncoming(transferId: String, accept: Boolean, trustSender5Min: Boolean = false) {
         val pending = _pendingIncoming.value.find { it.transferId == transferId }
-        if (accept && trustSender5Min && pending != null) {
-            autoAcceptUntilMs[pending.senderIp] = System.currentTimeMillis() + 5 * 60 * 1000L
+        if (accept && pending != null) {
+            if (trustSender5Min) {
+                autoAcceptUntilMs[pending.senderIp] = System.currentTimeMillis() + 5 * 60 * 1000L
+            }
+            if (!pending.batchId.isNullOrBlank()) {
+                acceptedBatches[pending.batchId] = System.currentTimeMillis() + 15 * 60 * 1000L
+            }
         }
         approvalChannels.remove(transferId)?.complete(accept)
         _pendingIncoming.value = _pendingIncoming.value.filterNot { it.transferId == transferId }
@@ -121,8 +127,8 @@ class FileDropEngine(
             current[idx] = item
         } else {
             current.add(0, item)
-            if (current.size > 60) {
-                current.subList(60, current.size).clear()
+            if (current.size > 150) {
+                current.subList(150, current.size).clear()
             }
         }
         _transfers.value = current
@@ -316,6 +322,11 @@ class FileDropEngine(
             val header = JSONObject(headerLine)
 
             transferId = header.optString("transfer_id", transferId)
+            val batchId = header.optString("batch_id", "").ifBlank { null }
+            val batchTotal = if (header.has("batch_total") && !header.isNull("batch_total")) {
+                header.optLong("batch_total", 0L).takeIf { it > 0L }
+            } else null
+
             cancelFlags[transferId] = cancelFlag
             activeSockets[transferId] = socket
 
@@ -331,19 +342,25 @@ class FileDropEngine(
             val settings = settingsStore.current
             val now = System.currentTimeMillis()
             val isTrusted = (autoAcceptUntilMs[peerIp] ?: 0L) > now
+            val isAcceptedBatch = batchId != null && (acceptedBatches[batchId] ?: 0L) > now
             val autoAccepted = when (settings.receivePolicy) {
                 "auto_all" -> true
                 "auto_trusted" -> isTrusted
                 else -> isTrusted
             }
 
-            val accepted = if (autoAccepted || isText) {
+            val accepted = if (autoAccepted || isAcceptedBatch || isText) {
+                if (batchId != null) {
+                    acceptedBatches[batchId] = now + 15 * 60 * 1000L
+                }
                 true
             } else {
                 val deferred = CompletableDeferred<Boolean>()
                 approvalChannels[transferId] = deferred
                 val req = PendingIncomingTransfer(
                     transferId = transferId,
+                    batchId = batchId,
+                    batchTotal = batchTotal,
                     filename = filename,
                     isFolder = isFolder,
                     totalBytes = totalSize,
@@ -356,6 +373,9 @@ class FileDropEngine(
                 val decision = withTimeoutOrNull(60_000L) { deferred.await() } ?: false
                 approvalChannels.remove(transferId)
                 _pendingIncoming.value = _pendingIncoming.value.filterNot { it.transferId == transferId }
+                if (decision && batchId != null) {
+                    acceptedBatches[batchId] = System.currentTimeMillis() + 15 * 60 * 1000L
+                }
                 decision
             }
 
@@ -369,6 +389,8 @@ class FileDropEngine(
                 upsertTransfer(
                     TransferItem(
                         transferId = transferId,
+                        batchId = batchId,
+                        batchTotal = batchTotal,
                         filename = filename,
                         isFolder = isFolder,
                         filesTransferred = 0,
@@ -418,6 +440,8 @@ class FileDropEngine(
 
             var item = TransferItem(
                 transferId = transferId,
+                batchId = batchId,
+                batchTotal = batchTotal,
                 filename = filename,
                 isFolder = isFolder,
                 filesTransferred = 0,
@@ -625,7 +649,7 @@ class FileDropEngine(
         val transferId = UUID.randomUUID().toString()
         val preview = trimmed.lines().firstOrNull()?.take(48) ?: "Clipboard Text"
 
-        var item = TransferItem(
+        val item = TransferItem(
             transferId = transferId,
             filename = preview,
             isFolder = false,
@@ -681,12 +705,20 @@ class FileDropEngine(
     }
 
     suspend fun sendUris(peerIp: String, peerName: String, uris: List<Uri>) = withContext(Dispatchers.IO) {
+        val batchId = if (uris.size > 1) UUID.randomUUID().toString() else null
+        val batchTotal = if (uris.size > 1) uris.size.toLong() else null
         for (uri in uris) {
-            sendSingleUri(peerIp, peerName, uri)
+            sendSingleUri(peerIp, peerName, uri, batchId, batchTotal)
         }
     }
 
-    suspend fun sendSingleUri(peerIp: String, peerName: String, uri: Uri) = withContext(Dispatchers.IO) {
+    suspend fun sendSingleUri(
+        peerIp: String,
+        peerName: String,
+        uri: Uri,
+        batchId: String? = null,
+        batchTotal: Long? = null
+    ) = withContext(Dispatchers.IO) {
         val (filename, totalSize) = queryUriNameAndSize(uri)
         val transferId = UUID.randomUUID().toString()
         val cancelFlag = AtomicBoolean(false)
@@ -694,6 +726,8 @@ class FileDropEngine(
 
         var item = TransferItem(
             transferId = transferId,
+            batchId = batchId,
+            batchTotal = batchTotal,
             filename = filename,
             isFolder = false,
             filesTransferred = 0,
@@ -716,6 +750,8 @@ class FileDropEngine(
 
                 val header = JSONObject().apply {
                     put("transfer_id", transferId)
+                    if (batchId != null) put("batch_id", batchId)
+                    if (batchTotal != null) put("batch_total", batchTotal)
                     put("kind", "file")
                     put("filename", filename)
                     put("size", totalSize)
@@ -950,7 +986,21 @@ class FileDropEngine(
         }
     }
 
-    suspend fun sendInstalledApp(peerIp: String, peerName: String, app: InstalledAppInfo) = withContext(Dispatchers.IO) {
+    suspend fun sendInstalledApps(peerIp: String, peerName: String, apps: List<InstalledAppInfo>) = withContext(Dispatchers.IO) {
+        val batchId = if (apps.size > 1) UUID.randomUUID().toString() else null
+        val batchTotal = if (apps.size > 1) apps.size.toLong() else null
+        for (app in apps) {
+            sendInstalledApp(peerIp, peerName, app, batchId, batchTotal)
+        }
+    }
+
+    suspend fun sendInstalledApp(
+        peerIp: String,
+        peerName: String,
+        app: InstalledAppInfo,
+        batchId: String? = null,
+        batchTotal: Long? = null
+    ) = withContext(Dispatchers.IO) {
         val safeBase = sanitizeName(app.label, app.packageName)
         var tempBundle: File? = null
         val transferId = UUID.randomUUID().toString()
@@ -992,6 +1042,8 @@ class FileDropEngine(
             val totalSize = fileToSend.length()
             var item = TransferItem(
                 transferId = transferId,
+                batchId = batchId,
+                batchTotal = batchTotal,
                 filename = sendName,
                 isFolder = false,
                 filesTransferred = 0,
@@ -1013,6 +1065,8 @@ class FileDropEngine(
 
                 val header = JSONObject().apply {
                     put("transfer_id", transferId)
+                    if (batchId != null) put("batch_id", batchId)
+                    if (batchTotal != null) put("batch_total", batchTotal)
                     put("kind", "file")
                     put("filename", sendName)
                     put("size", totalSize)
@@ -1083,6 +1137,8 @@ class FileDropEngine(
                 upsertTransfer(
                     TransferItem(
                         transferId = transferId,
+                        batchId = batchId,
+                        batchTotal = batchTotal,
                         filename = safeBase,
                         peerName = peerName,
                         peerIp = peerIp,

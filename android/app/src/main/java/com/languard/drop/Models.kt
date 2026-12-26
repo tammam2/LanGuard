@@ -13,6 +13,8 @@ data class PeerDevice(
 
 data class PendingIncomingTransfer(
     val transferId: String,
+    val batchId: String? = null,
+    val batchTotal: Long? = null,
     val filename: String,
     val isFolder: Boolean,
     val totalBytes: Long,
@@ -23,6 +25,8 @@ data class PendingIncomingTransfer(
 
 data class TransferItem(
     val transferId: String,
+    val batchId: String? = null,
+    val batchTotal: Long? = null,
     val filename: String,
     val isFolder: Boolean = false,
     val isText: Boolean = false,

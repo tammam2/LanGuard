@@ -24,6 +24,7 @@ pub struct InnerState {
     pub blocked_apps: HashMap<String, BlockedAppEvent>,
     pub traffic: TrafficStats,
     pub hotspot: HotspotStatus,
+    pub self_share: SelfShareStatus,
     pub profiles: Vec<GameProfile>,
     pub transfers: Vec<FileTransferProgress>,
     pub pending_incoming: Vec<PendingIncomingTransfer>,
@@ -37,8 +38,10 @@ pub struct AppState {
     pub inner: Arc<RwLock<InnerState>>,
     pub wfp: Arc<Mutex<WfpEngine>>,
     pub hotspot_child: Arc<Mutex<Option<tokio::process::Child>>>,
+    pub self_share_stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     pub pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     pub auto_accept_ips: Arc<Mutex<HashMap<String, i64>>>,
+    pub accepted_batches: Arc<Mutex<HashMap<String, i64>>>,
     pub cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
@@ -70,6 +73,7 @@ impl AppState {
                 ..Default::default()
             },
             hotspot: HotspotStatus::default(),
+            self_share: SelfShareStatus::default(),
             profiles,
             transfers: Vec::new(),
             pending_incoming: Vec::new(),
@@ -82,8 +86,10 @@ impl AppState {
             inner: Arc::new(RwLock::new(inner)),
             wfp: Arc::new(Mutex::new(WfpEngine::new())),
             hotspot_child: Arc::new(Mutex::new(None)),
+            self_share_stop: Arc::new(Mutex::new(None)),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
             auto_accept_ips: Arc::new(Mutex::new(HashMap::new())),
+            accepted_batches: Arc::new(Mutex::new(HashMap::new())),
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -126,6 +132,7 @@ impl AppState {
             blocked_apps,
             traffic: s.traffic.clone(),
             hotspot: s.hotspot.clone(),
+            self_share: s.self_share.clone(),
             pending_incoming: s.pending_incoming.clone(),
             settings: s.settings.clone(),
             effective_drops_folder: eff_dir,
