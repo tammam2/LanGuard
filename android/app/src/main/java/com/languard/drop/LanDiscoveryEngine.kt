@@ -233,7 +233,7 @@ class LanDiscoveryEngine(
             put("local_ip", info.ip)
             put("data_blocked", false)
             put("active_games", JSONArray())
-            put("version", "1.6.2")
+            put("version", "1.7.0")
         }.toString().toByteArray(Charsets.UTF_8)
 
         try {

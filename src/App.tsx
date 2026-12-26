@@ -2205,7 +2205,7 @@ function MainApp() {
               </div>
 
               <div className="pt-2 text-center text-[11px] text-slate-500/70 select-none">
-                LanGuard v1.6.2 • by Tammam Jahjah
+                LanGuard v1.7.0 • by Tammam Jahjah
               </div>
             </div>
           )}
@@ -2235,7 +2235,7 @@ function MainApp() {
         <div className="flex items-center gap-3 text-slate-400">
           <span className="text-emerald-400">● Dead-Man&apos;s Switch: Armed</span>
           <span className="text-slate-500/70 select-none">by Tammam Jahjah</span>
-          <span>v1.6.2</span>
+          <span>v1.7.0</span>
         </div>
       </footer>
 
