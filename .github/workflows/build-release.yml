@@ -25,7 +25,7 @@ jobs:
       - name: Detect changed platforms and version
         id: changes
         run: |
-          VER=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*//')
+          VER=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
           # Always build both on v2.0.0 release, manual workflow_dispatch, or single-commit repo
