@@ -354,6 +354,26 @@ function MainApp() {
     const closeCtx = () => setCtxMenu(null);
     window.addEventListener("click", closeCtx);
 
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") {
+        const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+        if (tag === "input" || tag === "textarea") return;
+        api.pasteClipboardFiles().then((paths) => {
+          if (paths && paths.length > 0) {
+            setDropPaths(paths);
+            setTab("files");
+            notify(
+              paths.length === 1
+                ? `Pasted: ${pathLeaf(paths[0])}`
+                : `Pasted ${paths.length} items from clipboard!`,
+              "ok"
+            );
+          }
+        }).catch(() => {});
+      }
+    };
+    window.addEventListener("keydown", handleGlobalKeyDown);
+
     const unsubs: Array<Promise<() => void>> = [
       listen<BlockedAppEvent>("smart-auth-detected", (ev) => {
         setSmartAuthPrompt(ev.payload);
@@ -413,6 +433,7 @@ function MainApp() {
     return () => {
       window.clearInterval(timer);
       window.removeEventListener("click", closeCtx);
+      window.removeEventListener("keydown", handleGlobalKeyDown);
       unsubs.forEach((p) => p.then((u) => u()));
     };
   }, []);
@@ -2177,7 +2198,7 @@ function MainApp() {
               </div>
 
               <div className="pt-2 text-center text-[11px] text-slate-500/70 select-none">
-                LanGuard v1.6.0 • by Tammam Jahjah
+                LanGuard v1.6.1 • by Tammam Jahjah
               </div>
             </div>
           )}
@@ -2207,7 +2228,7 @@ function MainApp() {
         <div className="flex items-center gap-3 text-slate-400">
           <span className="text-emerald-400">● Dead-Man&apos;s Switch: Armed</span>
           <span className="text-slate-500/70 select-none">by Tammam Jahjah</span>
-          <span>v1.6.0</span>
+          <span>v1.6.1</span>
         </div>
       </footer>
 

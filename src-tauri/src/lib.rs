@@ -41,9 +41,6 @@ pub fn run() {
             let handle = app.handle().clone();
             let st = app.state::<AppState>().inner().clone();
 
-            // Enable OS drag-and-drop across Windows Admin UIPI immediately on startup
-            win_drop::install_elevated_drop(handle.clone());
-
             tauri::async_runtime::spawn(async move {
                 let _ = lan_fixer::restore_network_snapshot().await;
                 let _ = lan_fixer::refresh_adapters_in_state(&st).await;
@@ -90,6 +87,8 @@ pub fn run() {
             commands::get_profiles,
             commands::save_game_profile,
             commands::delete_game_profile,
+            commands::paste_clipboard_files,
+            commands::relaunch_as_admin,
         ])
         .build(tauri::generate_context!())
         .expect("error while building LanGuard");

@@ -498,3 +498,16 @@ pub async fn delete_game_profile(
     save_profiles(&s.profiles).map_err(|e| e.to_string())?;
     Ok(s.profiles.clone())
 }
+
+
+#[tauri::command]
+pub async fn paste_clipboard_files() -> Result<Vec<String>, String> {
+    Ok(crate::win_drop::read_clipboard_files())
+}
+
+#[tauri::command]
+pub async fn relaunch_as_admin(app: AppHandle) -> Result<(), String> {
+    crate::win_drop::relaunch_as_admin()?;
+    app.exit(0);
+    Ok(())
+}

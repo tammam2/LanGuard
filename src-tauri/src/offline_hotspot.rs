@@ -5,7 +5,7 @@ use anyhow::Result;
 /// Formats a clean Wi-Fi Direct SSID that Windows strictly accepts.
 /// Windows `WiFiDirectAdvertisementPublisher` REQUIRES LegacySettings.Ssid to start with `DIRECT-XX-`
 /// (2 alphanumeric chars). If you omit that prefix, Windows ignores your SSID and broadcasts a random
-/// garbage name like `DIRECT-a9-DESKTOP-XYZ`.
+/// garbage name like `DIRECT-a9-DESKTOP-XYZ` with a random password.
 fn format_wifi_direct_ssid(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
@@ -28,7 +28,14 @@ fn format_wifi_direct_ssid(raw: &str) -> String {
             .strip_prefix("DIRECT-")
             .unwrap_or(base)
             .trim_start_matches('-');
-        format!("DIRECT-LG-{}", if stripped.is_empty() { "LanGuard" } else { stripped })
+        format!(
+            "DIRECT-LG-{}",
+            if stripped.is_empty() {
+                "LanGuard"
+            } else {
+                stripped
+            }
+        )
     };
     with_prefix.chars().take(32).collect()
 }
@@ -36,11 +43,10 @@ fn format_wifi_direct_ssid(raw: &str) -> String {
 /// Starts a PC Hotspot in one of two modes:
 /// 1. `windows_hotspot` (Recommended when laptop has any network profile):
 ///    Uses Windows `NetworkOperatorTetheringManager` with explicit 2.4 GHz / 5 GHz / Auto band
-///    selection and standard WPA2-PSK (never prompts other Windows laptops for a WPS PIN).
+///    selection and standard WPA2-PSK (exact custom SSID, built-in DHCP 192.168.137.1).
 /// 2. `offline_direct` (Works with ZERO internet):
 ///    Uses `WiFiDirectAdvertisementPublisher` Legacy AP with a valid `DIRECT-LG-...` SSID,
-///    an active `WiFiDirectConnectionListener` so clients can authenticate and receive an IP,
-///    and reads back the exact live SSID Windows is broadcasting.
+///    verifies `Status == Started`, and reads back the EXACT live SSID & password from Windows.
 pub async fn start_offline_hotspot(
     state: &AppState,
     ssid: String,
@@ -69,11 +75,11 @@ pub async fn start_offline_hotspot(
     };
 
     let mut final_ssid = ssid.trim().to_string();
-    let final_pass = password.trim().to_string();
+    let mut final_pass = password.trim().to_string();
 
     #[cfg(windows)]
     {
-        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         if chosen_mode == "windows_hotspot" {
@@ -136,7 +142,7 @@ if ($res.Status.ToString() -ne 'Success') {{
   throw ('Failed to start Windows Hotspot: ' + $res.Status.ToString() + ' ' + $res.AdditionalErrorMessage)
 }}
 $liveCfg = $mgr.GetCurrentAccessPointConfiguration()
-Write-Output ('STARTED|' + $liveCfg.Ssid)
+Write-Output ('STARTED|' + $liveCfg.Ssid + '|' + $liveCfg.Passphrase)
 "#,
                 ssid = safe_ssid,
                 pass = safe_pass,
@@ -155,17 +161,25 @@ Write-Output ('STARTED|' + $liveCfg.Ssid)
             }
             let stdout_str = String::from_utf8_lossy(&out.stdout);
             for line in stdout_str.lines() {
-                if let Some(live) = line.strip_prefix("STARTED|") {
-                    if !live.trim().is_empty() {
-                        final_ssid = live.trim().to_string();
+                if let Some(rest) = line.strip_prefix("STARTED|") {
+                    let mut parts = rest.splitn(2, '|');
+                    if let Some(s) = parts.next() {
+                        if !s.trim().is_empty() {
+                            final_ssid = s.trim().to_string();
+                        }
+                    }
+                    if let Some(p) = parts.next() {
+                        if !p.trim().is_empty() {
+                            final_pass = p.trim().to_string();
+                        }
                     }
                 }
             }
         } else {
             // Offline Wi-Fi Direct Legacy AP:
-            // 1. Format SSID with required `DIRECT-LG-` prefix so Windows does NOT overwrite it with random text.
-            // 2. Attach WiFiDirectConnectionListener so incoming clients actually complete WPA2-PSK association.
-            // 3. Wait for Status == Started and return the EXACT live SSID Windows is broadcasting.
+            // Clean PowerShell 5.1 WinRT script.
+            // Uses required `DIRECT-LG-` prefix so Windows accepts our exact SSID & password,
+            // verifies Status == Started, and returns the exact live SSID & password.
             final_ssid = format_wifi_direct_ssid(&final_ssid);
             let safe_ssid = final_ssid.replace('\'', "''");
             let safe_pass = final_pass.replace('\'', "''");
@@ -173,47 +187,42 @@ Write-Output ('STARTED|' + $liveCfg.Ssid)
             let ps_script = format!(
                 r#"
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-[Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
-[Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
-[Windows.Devices.WiFiDirect.WiFiDirectConnectionListener, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
-[Windows.Devices.WiFiDirect.WiFiDirectDevice, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
-[Windows.Security.Credentials.PasswordCredential, Windows.Security.Credentials, ContentType=WindowsRuntime] | Out-Null
+try {{
+  Add-Type -AssemblyName System.Runtime.WindowsRuntime
+  [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
+  [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability, Windows.Devices.WiFiDirect, ContentType=WindowsRuntime] | Out-Null
+  [Windows.Security.Credentials.PasswordCredential, Windows.Security.Credentials, ContentType=WindowsRuntime] | Out-Null
 
-$listener = New-Object Windows.Devices.WiFiDirect.WiFiDirectConnectionListener
-$connectedDevices = New-Object System.Collections.ArrayList
-Register-ObjectEvent -InputObject $listener -EventName ConnectionRequested -Action {{
-  try {{
-    $req = $EventArgs.GetConnectionRequest()
-    $devId = $req.DeviceInformation.Id
-    $op = [Windows.Devices.WiFiDirect.WiFiDirectDevice]::FromIdAsync($devId)
-    $null = $connectedDevices.Add($op)
-  }} catch {{}}
-}} | Out-Null
+  $pub = New-Object Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher
+  $pub.Advertisement.IsAutonomousGroupOwnerEnabled = $true
+  $pub.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::None
+  $pub.Advertisement.LegacySettings.IsEnabled = $true
+  $pub.Advertisement.LegacySettings.Ssid = '{ssid}'
+  $cred = New-Object Windows.Security.Credentials.PasswordCredential
+  $cred.Password = '{pass}'
+  $pub.Advertisement.LegacySettings.Passphrase = $cred
+  $pub.Start()
 
-$pub = New-Object Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher
-$pub.Advertisement.IsAutonomousGroupOwnerEnabled = $true
-$pub.Advertisement.ListenStateDiscoverability = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementListenStateDiscoverability]::Normal
-$pub.Advertisement.LegacySettings.IsEnabled = $true
-$pub.Advertisement.LegacySettings.Ssid = '{ssid}'
-$cred = New-Object Windows.Security.Credentials.PasswordCredential
-$cred.Password = '{pass}'
-$pub.Advertisement.LegacySettings.Passphrase = $cred
-$pub.Start()
-
-$deadline = (Get-Date).AddSeconds(6)
-while ($pub.Status.ToString() -ne 'Started' -and $pub.Status.ToString() -ne 'Aborted' -and (Get-Date) -lt $deadline) {{
-  Start-Sleep -Milliseconds 150
-}}
-if ($pub.Status.ToString() -ne 'Started') {{
-  Write-Output ('FAILED|Wi-Fi Direct AP failed to start (Status=' + $pub.Status.ToString() + '). Make sure Wi-Fi is turned ON on this PC.')
+  $deadline = (Get-Date).AddSeconds(6)
+  while ($pub.Status.ToString() -ne 'Started' -and $pub.Status.ToString() -ne 'Aborted' -and (Get-Date) -lt $deadline) {{
+    Start-Sleep -Milliseconds 150
+  }}
+  if ($pub.Status.ToString() -ne 'Started') {{
+    Write-Output ('FAILED|Wi-Fi Direct AP failed to start (Status=' + $pub.Status.ToString() + '). Ensure Wi-Fi is turned ON on this PC.')
+    [Console]::Out.Flush()
+    exit 1
+  }}
+  $liveSsid = $pub.Advertisement.LegacySettings.Ssid
+  $livePass = $pub.Advertisement.LegacySettings.Passphrase.Password
+  Write-Output ('STARTED|' + $liveSsid + '|' + $livePass)
+  [Console]::Out.Flush()
+  while ($pub.Status.ToString() -eq 'Started') {{
+    Start-Sleep -Seconds 3
+  }}
+}} catch {{
+  Write-Output ('FAILED|' + $_.Exception.Message)
+  [Console]::Out.Flush()
   exit 1
-}}
-$liveSsid = $pub.Advertisement.LegacySettings.Ssid
-Write-Output ('STARTED|' + $liveSsid)
-[Console]::Out.Flush()
-while ($pub.Status.ToString() -eq 'Started') {{
-  Start-Sleep -Seconds 3
 }}
 "#,
                 ssid = safe_ssid,
@@ -232,6 +241,7 @@ while ($pub.Status.ToString() -eq 'Started') {{
                 .stdout
                 .take()
                 .ok_or_else(|| anyhow::anyhow!("Failed to read Wi-Fi Direct output"))?;
+            let stderr = child.stderr.take();
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
             let read_res = tokio::time::timeout(
@@ -243,20 +253,44 @@ while ($pub.Status.ToString() -eq 'Started') {{
             match read_res {
                 Ok(Ok(n)) if n > 0 => {
                     let trimmed = line.trim();
-                    if let Some(live) = trimmed.strip_prefix("STARTED|") {
-                        if !live.trim().is_empty() {
-                            final_ssid = live.trim().to_string();
+                    if let Some(rest) = trimmed.strip_prefix("STARTED|") {
+                        let mut parts = rest.splitn(2, '|');
+                        if let Some(s) = parts.next() {
+                            if !s.trim().is_empty() {
+                                final_ssid = s.trim().to_string();
+                            }
+                        }
+                        if let Some(p) = parts.next() {
+                            if !p.trim().is_empty() {
+                                final_pass = p.trim().to_string();
+                            }
                         }
                     } else if let Some(err_msg) = trimmed.strip_prefix("FAILED|") {
                         let _ = child.kill().await;
                         anyhow::bail!("{}", err_msg);
+                    } else {
+                        let _ = child.kill().await;
+                        anyhow::bail!("Unexpected Wi-Fi Direct output: {}", trimmed);
                     }
                 }
                 _ => {
                     let _ = child.kill().await;
-                    anyhow::bail!(
-                        "Timed out starting Offline Wi-Fi Direct AP. Ensure your Wi-Fi adapter is enabled."
-                    );
+                    let mut err_buf = String::new();
+                    if let Some(mut se) = stderr {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            se.read_to_string(&mut err_buf),
+                        )
+                        .await;
+                    }
+                    let detail = err_buf.trim();
+                    if detail.is_empty() {
+                        anyhow::bail!(
+                            "Timed out starting Offline Wi-Fi Direct AP. Ensure your Wi-Fi adapter is enabled."
+                        );
+                    } else {
+                        anyhow::bail!("Wi-Fi Direct error: {}", detail);
+                    }
                 }
             }
 
@@ -272,8 +306,9 @@ while ($pub.Status.ToString() -eq 'Started') {{
         )
     } else {
         format!(
-            "Offline Wi-Fi Direct AP active. Connect phones or PCs to '{}' using the password below (on Windows laptops, click 'Connect using a security key instead' if prompted for PIN).",
-            final_ssid
+            "Offline Wi-Fi Direct AP active. Connect phones or PCs to '{}' using password '{}' (on Windows laptops, click 'Connect using a security key instead' if prompted for PIN).",
+            final_ssid,
+            final_pass
         )
     };
 

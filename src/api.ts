@@ -92,4 +92,6 @@ export const api = {
     }),
   deleteGameProfile: (id: string) =>
     invoke<GameProfile[]>("delete_game_profile", { id }),
+  pasteClipboardFiles: () => invoke<string[]>("paste_clipboard_files"),
+  relaunchAsAdmin: () => invoke<void>("relaunch_as_admin"),
 };
