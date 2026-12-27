@@ -152,3 +152,60 @@ jobs:
             dist-win/LanGuard.exe
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  carry-forward-assets:
+    runs-on: ubuntu-latest
+    needs: [ detect-changes, build-android, build-windows ]
+    if: >-
+      always()
+      && (needs.detect-changes.outputs.windows == 'true' || needs.detect-changes.outputs.android == 'true')
+      && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped')
+      && (needs.build-android.result == 'success' || needs.build-android.result == 'skipped')
+      && (needs.detect-changes.outputs.windows != 'true' || needs.detect-changes.outputs.android != 'true')
+    steps:
+      - name: Carry forward unchanged platform assets to Latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ needs.detect-changes.outputs.version }}
+          WIN_BUILT: ${{ needs.detect-changes.outputs.windows }}
+          AND_BUILT: ${{ needs.detect-changes.outputs.android }}
+        run: |
+          set -euo pipefail
+          mkdir -p carry
+          RELEASES_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20")
+
+          if [ "$AND_BUILT" != "true" ]; then
+            APK_URL=$(echo "$RELEASES_JSON" | jq -r --arg tag "$TAG" '
+              [.[] | select(.draft == false and .tag_name != $tag)
+                | .assets[] | select(.name | test("^LanGuard-Android-v.*\.apk$"))][0]
+              | .browser_download_url // empty')
+            APK_NAME=$(echo "$RELEASES_JSON" | jq -r --arg tag "$TAG" '
+              [.[] | select(.draft == false and .tag_name != $tag)
+                | .assets[] | select(.name | test("^LanGuard-Android-v.*\.apk$"))][0]
+              | .name // empty')
+            if [ -n "$APK_URL" ] && [ -n "$APK_NAME" ]; then
+              echo "Carrying forward $APK_NAME to $TAG..."
+              curl -sSL -H "Authorization: Bearer $GH_TOKEN" "$APK_URL" -o "carry/$APK_NAME"
+              gh release upload "$TAG" "carry/$APK_NAME" --clobber
+            else
+              echo "No prior Android APK found to carry forward."
+            fi
+          fi
+
+          if [ "$WIN_BUILT" != "true" ]; then
+            PREV_WIN_TAG=$(echo "$RELEASES_JSON" | jq -r --arg tag "$TAG" '
+              [.[] | select(.draft == false and .tag_name != $tag)
+                | select(.assets | any(.name | test("^LanGuard-Windows-v.*\.exe$")))][0]
+              | .tag_name // empty')
+            if [ -n "$PREV_WIN_TAG" ]; then
+              echo "Carrying forward Windows assets from $PREV_WIN_TAG to $TAG..."
+              gh release download "$PREV_WIN_TAG" -p "LanGuard-Windows-v*.exe" -p "LanGuard.exe" -D carry/ || true
+              shopt -s nullglob
+              WIN_FILES=(carry/*.exe)
+              if [ ${#WIN_FILES[@]} -gt 0 ]; then
+                gh release upload "$TAG" "${WIN_FILES[@]}" --clobber
+              fi
+            else
+              echo "No prior Windows release found to carry forward."
+            fi
+          fi
