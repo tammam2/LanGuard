@@ -29,7 +29,7 @@ pub struct AppSettings {
     pub auto_sort_subfolders: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveGameServer {
     pub game_name: String,
     pub ip: String,

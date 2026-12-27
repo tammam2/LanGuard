@@ -251,15 +251,17 @@ function IncomingNotifyPopup() {
 
 function SplashOverlay({ onDone }: { onDone: () => void }) {
   const [exiting, setExiting] = useState(false);
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
 
   useEffect(() => {
     const t1 = window.setTimeout(() => setExiting(true), 1700);
-    const t2 = window.setTimeout(() => onDone(), 2150);
+    const t2 = window.setTimeout(() => onDoneRef.current(), 2150);
     return () => {
       window.clearTimeout(t1);
       window.clearTimeout(t2);
     };
-  }, [onDone]);
+  }, []);
 
   return (
     <div
@@ -370,6 +372,9 @@ function MainApp() {
       if (!settingsInitializedRef.current && s.settings) {
         setSettingsDraft(s.settings);
         settingsInitializedRef.current = true;
+        if (s.data_blocker_active && s.blocked_apps.length > 0) {
+          setSmartAuthPrompt((prev) => prev ?? s.blocked_apps[0]);
+        }
       }
     } catch (e) {
       console.error(e);
@@ -403,12 +408,31 @@ function MainApp() {
 
   useEffect(() => {
     let inFlight = false;
+    let pendingRefresh = false;
+    let coalesceTimer: number | null = null;
+
     const safeRefresh = () => {
-      if (document.hidden || inFlight) return;
+      if (document.hidden) return;
+      if (inFlight) {
+        pendingRefresh = true;
+        return;
+      }
       inFlight = true;
       refreshAll().finally(() => {
         inFlight = false;
+        if (pendingRefresh && !document.hidden) {
+          pendingRefresh = false;
+          scheduleRefresh();
+        }
       });
+    };
+
+    const scheduleRefresh = () => {
+      if (document.hidden || coalesceTimer !== null) return;
+      coalesceTimer = window.setTimeout(() => {
+        coalesceTimer = null;
+        safeRefresh();
+      }, 200);
     };
 
     safeRefresh();
@@ -419,8 +443,7 @@ function MainApp() {
     };
     document.addEventListener("visibilitychange", onVisibility);
 
-    // Gentle 2.5s tick ONLY while visible (0 polling & flat RAM when minimized to tray)
-    const timer = window.setInterval(safeRefresh, 2500);
+    // 100% event-driven via Rust languard://state pushes (zero frontend polling!)
     const closeCtx = () => setCtxMenu(null);
     window.addEventListener("click", closeCtx);
 
@@ -446,7 +469,7 @@ function MainApp() {
 
     const unsubs: Array<Promise<() => void>> = [
       listen("languard://state", () => {
-        safeRefresh();
+        scheduleRefresh();
       }),
       listen<PendingIncomingTransfer>("languard://incoming", () => {
         safeRefresh();
@@ -516,7 +539,7 @@ function MainApp() {
     unsubs.push(dragUnsub);
 
     return () => {
-      window.clearInterval(timer);
+      if (coalesceTimer !== null) window.clearTimeout(coalesceTimer);
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("click", closeCtx);
       window.removeEventListener("keydown", handleGlobalKeyDown);
@@ -2378,7 +2401,7 @@ function MainApp() {
                   <div className="text-xs text-slate-400 mt-0.5">
                     {snap?.update?.error
                       ? snap.update.error
-                      : snap?.update?.status_msg ?? "Current version: v2.0.2"}
+                      : snap?.update?.status_msg ?? "Current version: v2.0.3"}
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -2406,7 +2429,7 @@ function MainApp() {
               </div>
 
               <div className="pt-2 text-center text-[11px] text-slate-500/70 select-none">
-                LanGuard v2.0.2 • by Tammam Jahjah
+                LanGuard v2.0.3 • by Tammam Jahjah
               </div>
             </div>
           )}
@@ -2435,7 +2458,7 @@ function MainApp() {
         <div className="flex items-center gap-3 text-slate-400">
           <span className="text-emerald-400">● Safety Switch: Active</span>
           <span className="text-slate-500/70 select-none">by Tammam Jahjah</span>
-          <span>v2.0.2</span>
+          <span>v2.0.3</span>
         </div>
       </footer>
 

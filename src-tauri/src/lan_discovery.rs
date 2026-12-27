@@ -1,5 +1,5 @@
 use crate::lan_fixer::refresh_adapters_in_state;
-use crate::models::{ActiveGameServer, PeerInfo};
+use crate::models::{ActiveGameServer, PeerInfo, UiEvent};
 use crate::state::AppState;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -175,7 +175,18 @@ pub async fn scan_local_games_once(state: &AppState) {
             }
         }
     }
-    state.inner.write().await.active_games = found;
+    let changed = {
+        let mut s = state.inner.write().await;
+        if s.active_games != found {
+            s.active_games = found;
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        state.emit_ui(UiEvent::StateChanged);
+    }
 }
 
 /// Trigger an immediate full refresh (adapters + discovery burst + game scan + stale prune).
@@ -220,31 +231,44 @@ pub fn spawn_discovery_and_ping(state: AppState) {
                         }
                     }
                     if let Ok(beacon) = serde_json::from_slice::<DiscoveryBeacon>(&buf[..len]) {
-                        let mut s = recv_state.inner.write().await;
-                        if beacon.peer_id == s.peer_id {
-                            continue;
+                        let changed = {
+                            let mut s = recv_state.inner.write().await;
+                            if beacon.peer_id == s.peer_id {
+                                continue;
+                            }
+                            // Prefer source IP from actual LAN packet (always real Wi-Fi IP)
+                            let ip = src.ip().to_string();
+                            let now = Utc::now().timestamp();
+                            let is_new = !s.peers.contains_key(&beacon.peer_id);
+                            let entry = s.peers.entry(beacon.peer_id.clone()).or_insert_with(|| PeerInfo {
+                                peer_id: beacon.peer_id.clone(),
+                                username: beacon.username.clone(),
+                                hostname: beacon.hostname.clone(),
+                                ip: ip.clone(),
+                                ping_ms: None,
+                                jitter_ms: None,
+                                packet_loss_pct: 0.0,
+                                data_blocked: beacon.data_blocked,
+                                active_games: beacon.active_games.clone(),
+                                last_seen_unix: now,
+                            });
+                            let dirty = is_new
+                                || entry.username != beacon.username
+                                || entry.hostname != beacon.hostname
+                                || entry.ip != ip
+                                || entry.data_blocked != beacon.data_blocked
+                                || entry.active_games != beacon.active_games;
+                            entry.username = beacon.username;
+                            entry.hostname = beacon.hostname;
+                            entry.ip = ip;
+                            entry.data_blocked = beacon.data_blocked;
+                            entry.active_games = beacon.active_games;
+                            entry.last_seen_unix = now;
+                            dirty
+                        };
+                        if changed {
+                            recv_state.emit_ui(UiEvent::StateChanged);
                         }
-                        // Prefer source IP from actual LAN packet (always real Wi-Fi IP)
-                        let ip = src.ip().to_string();
-                        let now = Utc::now().timestamp();
-                        let entry = s.peers.entry(beacon.peer_id.clone()).or_insert_with(|| PeerInfo {
-                            peer_id: beacon.peer_id.clone(),
-                            username: beacon.username.clone(),
-                            hostname: beacon.hostname.clone(),
-                            ip: ip.clone(),
-                            ping_ms: None,
-                            jitter_ms: None,
-                            packet_loss_pct: 0.0,
-                            data_blocked: beacon.data_blocked,
-                            active_games: beacon.active_games.clone(),
-                            last_seen_unix: now,
-                        });
-                        entry.username = beacon.username;
-                        entry.hostname = beacon.hostname;
-                        entry.ip = ip;
-                        entry.data_blocked = beacon.data_blocked;
-                        entry.active_games = beacon.active_games;
-                        entry.last_seen_unix = now;
                     }
                 }
             }
@@ -258,10 +282,15 @@ pub fn spawn_discovery_and_ping(state: AppState) {
             if tick_count % 5 == 0 {
                 let _ = refresh_adapters_in_state(&st_disc).await;
             }
-            {
+            let pruned = {
                 let mut s = st_disc.inner.write().await;
+                let before = s.peers.len();
                 let now = Utc::now().timestamp();
                 s.peers.retain(|_, p| now - p.last_seen_unix < 12);
+                s.peers.len() != before
+            };
+            if pruned {
+                st_disc.emit_ui(UiEvent::StateChanged);
             }
             send_discovery_beacon_once(&st_disc).await;
         }
@@ -317,11 +346,25 @@ pub fn spawn_discovery_and_ping(state: AppState) {
                                 };
                                 drop(st_map);
 
-                                let mut s = recv_state.inner.write().await;
-                                if let Some(peer) = s.peers.get_mut(&pkt.peer_id) {
-                                    peer.ping_ms = Some((rtt * 10.0).round() / 10.0);
-                                    peer.jitter_ms = Some((jitter * 10.0).round() / 10.0);
-                                    peer.packet_loss_pct = (loss * 10.0).round() / 10.0;
+                                let ping_changed = {
+                                    let mut s = recv_state.inner.write().await;
+                                    if let Some(peer) = s.peers.get_mut(&pkt.peer_id) {
+                                        let new_ping = Some((rtt * 10.0).round() / 10.0);
+                                        let new_jitter = Some((jitter * 10.0).round() / 10.0);
+                                        let new_loss = (loss * 10.0).round() / 10.0;
+                                        let dirty = peer.ping_ms != new_ping
+                                            || peer.jitter_ms != new_jitter
+                                            || (peer.packet_loss_pct - new_loss).abs() > f64::EPSILON;
+                                        peer.ping_ms = new_ping;
+                                        peer.jitter_ms = new_jitter;
+                                        peer.packet_loss_pct = new_loss;
+                                        dirty
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if ping_changed {
+                                    recv_state.emit_ui(UiEvent::StateChanged);
                                 }
                             }
                         }

@@ -18,10 +18,11 @@ pub mod win_drop;
 use crate::models::UiEvent;
 use crate::state::AppState;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 
 fn install_panic_logger() {
     std::panic::set_hook(Box::new(|info| {
@@ -32,6 +33,30 @@ fn install_panic_logger() {
         let msg = format!("[{}] PANIC: {}\n", chrono::Utc::now(), info);
         let _ = std::fs::write(log_path, msg);
     }));
+}
+
+pub fn open_or_create_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        return;
+    }
+
+    if let Ok(w) = WebviewWindowBuilder::new(
+        app,
+        "main",
+        WebviewUrl::App("index.html".into()),
+    )
+    .title("LanGuard")
+    .inner_size(1200.0, 760.0)
+    .min_inner_size(760.0, 540.0)
+    .resizable(true)
+    .center()
+    .build() {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
 }
 
 fn spawn_on_demand_notify_popup(app: &AppHandle) {
@@ -85,6 +110,9 @@ pub fn run() {
 
     let app_state = AppState::new(rt.clone());
     let cleanup_state = app_state.clone();
+    let quitting = Arc::new(AtomicBool::new(false));
+    let quitting_setup = quitting.clone();
+    let quitting_run = quitting.clone();
 
     let app = tauri::Builder::default()
         .manage(app_state.clone())
@@ -108,13 +136,10 @@ pub fn run() {
                 .tooltip("LanGuard")
                 .on_menu_event({
                     let st_menu = st.clone();
+                    let quitting_tray = quitting_setup.clone();
                     move |app, event| match event.id().as_ref() {
                         "tray_open" => {
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.show();
-                                let _ = w.unminimize();
-                                let _ = w.set_focus();
-                            }
+                            open_or_create_main_window(app);
                         }
                         "tray_fix" => {
                             let st_bg = st_menu.clone();
@@ -129,6 +154,7 @@ pub fn run() {
                             });
                         }
                         "tray_quit" => {
+                            quitting_tray.store(true, Ordering::SeqCst);
                             app.exit(0);
                         }
                         _ => {}
@@ -141,11 +167,7 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        if let Some(w) = tray.app_handle().get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.unminimize();
-                            let _ = w.set_focus();
-                        }
+                        open_or_create_main_window(tray.app_handle());
                     }
                 });
 
@@ -154,16 +176,8 @@ pub fn run() {
             }
             let _ = tray_builder.build(app)?;
 
-            // Intercept Close (X) on main window -> hide to System Tray!
-            if let Some(main_win) = app.get_webview_window("main") {
-                let win_clone = main_win.clone();
-                main_win.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        let _ = win_clone.hide();
-                    }
-                });
-            }
+            // Close (X) on main window destroys WebView2 immediately (~15 MB idle RAM in tray).
+            // RunEvent::ExitRequested keeps the pure-Rust backend & tray alive until Quit LanGuard.
 
             // Start 100% Pure-Rust background networking & monitoring engines
             let st_bg = st.clone();
@@ -279,8 +293,13 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building LanGuard");
 
-    app.run(move |app_handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(move |app_handle, event| match event {
+        RunEvent::ExitRequested { api, .. } => {
+            if !quitting_run.load(Ordering::SeqCst) {
+                api.prevent_exit();
+            }
+        }
+        RunEvent::Exit => {
             if let Some(w) = app_handle.get_webview_window("incoming-notify") {
                 let _ = w.destroy();
             }
@@ -291,5 +310,6 @@ pub fn run() {
                 let _ = lan_fixer::restore_network_snapshot().await;
             });
         }
+        _ => {}
     });
 }

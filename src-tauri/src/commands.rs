@@ -443,11 +443,7 @@ pub async fn download_and_install_update(state: State<'_, AppState>) -> Result<(
 
 #[tauri::command]
 pub async fn focus_main_window(app: AppHandle) -> Result<(), String> {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-    }
+    crate::open_or_create_main_window(&app);
     if let Some(p) = app.get_webview_window("incoming-notify") {
         let _ = p.destroy();
     }

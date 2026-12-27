@@ -126,12 +126,18 @@ pub fn spawn_smart_auth_and_traffic_monitor(state: AppState) {
             let tx_bps = (tx_delta as f64 / elapsed_secs).round() as u64;
             let total_bps = rx_bps.saturating_add(tx_bps);
 
-            {
+            let traffic_changed = {
                 let mut s = state.inner.write().await;
+                let next_iface = matched_iface.or(selected_name);
+                let dirty = s.traffic.rx_bytes_per_sec != rx_bps
+                    || s.traffic.tx_bytes_per_sec != tx_bps
+                    || s.traffic.active_transfer_bps != active_drop_bps
+                    || s.traffic.monitored_adapter != next_iface
+                    || s.traffic.data_blocker_active != blocking;
                 s.traffic.rx_bytes_per_sec = rx_bps;
                 s.traffic.tx_bytes_per_sec = tx_bps;
                 s.traffic.active_transfer_bps = active_drop_bps;
-                s.traffic.monitored_adapter = matched_iface.or(selected_name);
+                s.traffic.monitored_adapter = next_iface;
                 if blocking {
                     s.traffic.lan_bytes_per_sec = total_bps;
                     s.traffic.internet_bytes_per_sec = 0;
@@ -144,6 +150,10 @@ pub fn spawn_smart_auth_and_traffic_monitor(state: AppState) {
                     s.traffic.internet_bytes_per_sec = total_bps.saturating_sub(active_drop_bps);
                 }
                 s.traffic.data_blocker_active = blocking;
+                dirty
+            };
+            if traffic_changed {
+                state.emit_ui(UiEvent::StateChanged);
             }
 
             // Check launchers every 2 seconds when Data Blocker is active
@@ -194,6 +204,7 @@ pub fn spawn_smart_auth_and_traffic_monitor(state: AppState) {
                     if emit_prompt {
                         state.emit_ui(UiEvent::SmartAuthDetected(event_snapshot));
                     }
+                    state.emit_ui(UiEvent::StateChanged);
                 }
             }
         }
