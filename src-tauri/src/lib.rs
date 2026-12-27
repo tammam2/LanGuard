@@ -24,6 +24,37 @@ use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 
+const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:45459";
+
+fn acquire_single_instance_lock() -> Option<std::net::TcpListener> {
+    let is_elevated_takeover = std::env::args().any(|a| a == "--elevated");
+    let max_attempts = if is_elevated_takeover { 30 } else { 1 };
+
+    for attempt in 0..max_attempts {
+        match std::net::TcpListener::bind(SINGLE_INSTANCE_ADDR) {
+            Ok(listener) => return Some(listener),
+            Err(_) => {
+                if is_elevated_takeover && attempt + 1 < max_attempts {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    continue;
+                }
+                if let Ok(addr) = SINGLE_INSTANCE_ADDR.parse() {
+                    if let Ok(mut stream) = std::net::TcpStream::connect_timeout(
+                        &addr,
+                        std::time::Duration::from_millis(400),
+                    ) {
+                        use std::io::Write;
+                        let _ = stream.write_all(b"SHOW\n");
+                        let _ = stream.flush();
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
 fn install_panic_logger() {
     std::panic::set_hook(Box::new(|info| {
         let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -101,6 +132,10 @@ fn spawn_on_demand_notify_popup(app: &AppHandle) {
 pub fn run() {
     install_panic_logger();
 
+    let Some(single_instance_listener) = acquire_single_instance_lock() else {
+        return;
+    };
+
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -119,6 +154,24 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let st = app.state::<AppState>().inner().clone();
+
+            // Wake-up listener: double-clicking the shortcut reopens this instance instead of spawning a duplicate
+            let wake_handle = handle.clone();
+            std::thread::spawn(move || {
+                use std::io::Read;
+                for stream in single_instance_listener.incoming().flatten() {
+                    let mut s = stream;
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+                    let mut buf = [0u8; 32];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if n == 0 || buf[..n].starts_with(b"SHOW") {
+                        let h = wake_handle.clone();
+                        let _ = wake_handle.run_on_main_thread(move || {
+                            open_or_create_main_window(&h);
+                        });
+                    }
+                }
+            });
 
             // Build System Tray (Minimize to Tray keeps LAN drop + WFP active with flat RAM)
             let open_i = MenuItemBuilder::with_id("tray_open", "Open LanGuard").build(app)?;

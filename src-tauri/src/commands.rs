@@ -411,7 +411,7 @@ pub async fn relaunch_as_admin() -> Result<(), String> {
                     HWND::default(),
                     w!("runas"),
                     PCWSTR(exe_w.as_ptr()),
-                    PCWSTR::null(),
+                    w!("--elevated"),
                     PCWSTR::null(),
                     SW_SHOWNORMAL,
                 );

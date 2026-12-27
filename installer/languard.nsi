@@ -47,12 +47,27 @@ Unicode True
 
 !insertmacro MUI_LANGUAGE "English"
 
+Function .onInit
+  SetRegView 64
+  ReadRegStr $0 HKLM "Software\${APP_NAME}" "InstallDir"
+  StrCmp $0 "" 0 done_dir
+    ; Migrate legacy 32-bit WOW6432Node InstallDir from v2.0.1-v2.0.3 if present
+    SetRegView 32
+    ReadRegStr $0 HKLM "Software\${APP_NAME}" "InstallDir"
+    SetRegView 64
+    StrCmp $0 "" done_dir
+      StrCpy $INSTDIR $0
+  done_dir:
+FunctionEnd
+
 Section "Install"
+  SetRegView 64
   SetShellVarContext all
   SetOutPath "$INSTDIR"
 
-  ; Close any running instance cleanly before replacing the binary
+  ; Close ALL running instances cleanly before replacing the binary
   nsExec::ExecToLog 'taskkill /F /IM LanGuard.exe'
+  Sleep 500
 
   File "/oname=LanGuard.exe" "${EXE_PATH}"
   File "/oname=icon.ico" "..\assets\icon.ico"
@@ -73,9 +88,14 @@ Section "Install"
   WriteRegStr HKLM "${UNINST_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoRepair" 1
+
+  ; In silent (/S) auto-update mode, relaunch the updated LanGuard automatically
+  IfSilent 0 +2
+    Exec '"$INSTDIR\LanGuard.exe"'
 SectionEnd
 
 Section "Uninstall"
+  SetRegView 64
   SetShellVarContext all
   nsExec::ExecToLog 'taskkill /F /IM LanGuard.exe'
 

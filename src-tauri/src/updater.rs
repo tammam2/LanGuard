@@ -70,47 +70,49 @@ fn read_installed_dir_from_registry() -> Option<PathBuf> {
     use windows::core::w;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
-        REG_VALUE_TYPE,
+        KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_VALUE_TYPE,
     };
 
-    unsafe {
-        let mut hkey = HKEY::default();
-        if RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            w!("Software\\LanGuard"),
-            0,
-            KEY_READ,
-            &mut hkey,
-        )
-        .is_err()
-        {
-            return None;
-        }
-        let mut buf = vec![0u16; 520];
-        let mut cb_data = (buf.len() * 2) as u32;
-        let mut typ = REG_VALUE_TYPE(0);
-        let res = RegQueryValueExW(
-            hkey,
-            w!("InstallDir"),
-            None,
-            Some(&mut typ),
-            Some(buf.as_mut_ptr() as *mut u8),
-            Some(&mut cb_data),
-        );
-        let _ = RegCloseKey(hkey);
-        if res.is_err() || cb_data < 2 {
-            return None;
-        }
-        let wchar_len = (cb_data as usize) / 2;
-        let slice = &buf[..wchar_len.min(buf.len())];
-        let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-        let s = String::from_utf16_lossy(&slice[..nul_pos]).trim().to_string();
-        if s.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(s))
+    // Check both 64-bit registry and legacy 32-bit WOW6432Node (written by pre-2.0.4 NSIS installers)
+    for sam in [KEY_READ | KEY_WOW64_64KEY, KEY_READ | KEY_WOW64_32KEY] {
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                w!("Software\\LanGuard"),
+                0,
+                sam,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                continue;
+            }
+            let mut buf = vec![0u16; 520];
+            let mut cb_data = (buf.len() * 2) as u32;
+            let mut typ = REG_VALUE_TYPE(0);
+            let res = RegQueryValueExW(
+                hkey,
+                w!("InstallDir"),
+                None,
+                Some(&mut typ),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut cb_data),
+            );
+            let _ = RegCloseKey(hkey);
+            if res.is_err() || cb_data < 2 {
+                continue;
+            }
+            let wchar_len = (cb_data as usize) / 2;
+            let slice = &buf[..wchar_len.min(buf.len())];
+            let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let s = String::from_utf16_lossy(&slice[..nul_pos]).trim().to_string();
+            if !s.is_empty() {
+                return Some(PathBuf::from(s));
+            }
         }
     }
+    None
 }
 
 #[cfg(not(windows))]
@@ -124,19 +126,31 @@ pub fn is_installed_mode() -> bool {
     let Ok(cur_exe) = std::env::current_exe() else {
         return false;
     };
-    let Some(install_dir) = read_installed_dir_from_registry() else {
-        return false;
-    };
     let cur_str = cur_exe
         .to_string_lossy()
         .replace('/', "\\")
         .to_lowercase();
-    let dir_str = install_dir
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase();
-    !dir_str.is_empty() && cur_str.starts_with(&dir_str)
+
+    if let Some(install_dir) = read_installed_dir_from_registry() {
+        let dir_str = install_dir
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase();
+        if !dir_str.is_empty() && cur_str.starts_with(&dir_str) {
+            return true;
+        }
+    }
+
+    // Fallback: if Uninstall.exe sits next to LanGuard.exe or exe is in Program Files, treat as installed
+    if cur_exe
+        .parent()
+        .map(|d| d.join("Uninstall.exe").exists())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    cur_str.contains("\\program files\\") || cur_str.contains("\\program files (x86)\\")
 }
 
 pub async fn check_for_updates(state: &AppState, silent: bool) -> Result<Option<UpdateInfo>> {
@@ -344,28 +358,62 @@ pub async fn download_and_install_update(state: &AppState) -> Result<()> {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
 
         if is_setup {
-            // Launch NSIS Setup interactively so user clicks Install (InstallDir is pre-filled from registry!)
-            std::process::Command::new(&target_file).spawn()?;
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            // Launch NSIS Setup silently (/S) with UAC elevation: kills all instances, updates in-place, and auto-relaunches!
+            use windows::core::{w, HSTRING, PCWSTR};
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+            let file_w = HSTRING::from(target_file.as_os_str());
+            let rc = unsafe {
+                ShellExecuteW(
+                    HWND::default(),
+                    w!("runas"),
+                    PCWSTR(file_w.as_ptr()),
+                    w!("/S"),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if (rc.0 as isize) <= 32 {
+                let err = "Update cancelled (Administrator permission required).".to_string();
+                let mut s = state.inner.write().await;
+                s.update.downloading = false;
+                s.update.error = Some(err.clone());
+                s.update.status_msg = None;
+                drop(s);
+                state.emit_ui(UiEvent::StateChanged);
+                return Err(anyhow!(err));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
             std::process::exit(0);
         } else {
-            // Portable mode: hot-swap current LanGuard.exe cleanly via cmd script
+            // Portable mode: kill ALL running LanGuard.exe instances, retry copy up to 8x, then relaunch
             let current_exe = std::env::current_exe()?;
-            let pid = std::process::id();
+            let exe_name = current_exe
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "LanGuard.exe".to_string());
             let script_path = update_dir.join("apply_update.cmd");
             let script = format!(
                 "@echo off\r\n\
-                 :wait\r\n\
-                 tasklist /FI \"PID eq {pid}\" 2>nul | find \"{pid}\" >nul\r\n\
-                 if not errorlevel 1 (\r\n\
-                   timeout /t 1 /nobreak >nul\r\n\
-                   goto wait\r\n\
+                 timeout /t 1 /nobreak >nul\r\n\
+                 taskkill /F /IM \"{exe_name}\" >nul 2>&1\r\n\
+                 taskkill /F /IM \"LanGuard.exe\" >nul 2>&1\r\n\
+                 set tries=0\r\n\
+                 :retry\r\n\
+                 set /a tries+=1\r\n\
+                 copy /Y \"{new}\" \"{cur}\" >nul 2>&1\r\n\
+                 if errorlevel 1 (\r\n\
+                   if %tries% LSS 10 (\r\n\
+                     timeout /t 1 /nobreak >nul\r\n\
+                     goto retry\r\n\
+                   )\r\n\
                  )\r\n\
-                 copy /Y \"{new}\" \"{cur}\" >nul\r\n\
                  start \"\" \"{cur}\"\r\n\
                  del /f /q \"{new}\" >nul 2>&1\r\n\
                  del /f /q \"%~f0\" >nul 2>&1\r\n",
-                pid = pid,
+                exe_name = exe_name,
                 new = target_file.to_string_lossy(),
                 cur = current_exe.to_string_lossy(),
             );

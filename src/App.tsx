@@ -2401,7 +2401,7 @@ function MainApp() {
                   <div className="text-xs text-slate-400 mt-0.5">
                     {snap?.update?.error
                       ? snap.update.error
-                      : snap?.update?.status_msg ?? "Current version: v2.0.3"}
+                      : snap?.update?.status_msg ?? "Current version: v2.0.4"}
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -2429,7 +2429,7 @@ function MainApp() {
               </div>
 
               <div className="pt-2 text-center text-[11px] text-slate-500/70 select-none">
-                LanGuard v2.0.3 • by Tammam Jahjah
+                LanGuard v2.0.4 • by Tammam Jahjah
               </div>
             </div>
           )}
@@ -2458,7 +2458,7 @@ function MainApp() {
         <div className="flex items-center gap-3 text-slate-400">
           <span className="text-emerald-400">● Safety Switch: Active</span>
           <span className="text-slate-500/70 select-none">by Tammam Jahjah</span>
-          <span>v2.0.3</span>
+          <span>v2.0.4</span>
         </div>
       </footer>
 
