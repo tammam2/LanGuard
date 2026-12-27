@@ -177,7 +177,7 @@ jobs:
           if [ "$AND_BUILT" != "true" ]; then
             PREV_AND_TAG=$(echo "$RELEASES_JSON" | jq -r --arg tag "$TAG" '
               [.[] | select(.draft == false and .tag_name != $tag)
-                | select(.assets | any(.name | test("^LanGuard-Android-v.*\.apk$")))][0]
+                | select(.assets | any(.name | startswith("LanGuard-Android-v") and endswith(".apk")))][0]
               | .tag_name // empty')
             if [ -n "$PREV_AND_TAG" ]; then
               echo "Carrying forward Android APK from $PREV_AND_TAG to $TAG..."
@@ -195,7 +195,7 @@ jobs:
           if [ "$WIN_BUILT" != "true" ]; then
             PREV_WIN_TAG=$(echo "$RELEASES_JSON" | jq -r --arg tag "$TAG" '
               [.[] | select(.draft == false and .tag_name != $tag)
-                | select(.assets | any(.name | test("^LanGuard-Windows-v.*\.exe$")))][0]
+                | select(.assets | any(.name | startswith("LanGuard-Windows-v") and endswith(".exe")))][0]
               | .tag_name // empty')
             if [ -n "$PREV_WIN_TAG" ]; then
               echo "Carrying forward Windows assets from $PREV_WIN_TAG to $TAG..."
