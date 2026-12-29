@@ -102,6 +102,9 @@ export const api = {
   checkForUpdates: (silent = false) =>
     invoke<UpdateInfo | null>("check_for_updates", { silent }),
   downloadAndInstallUpdate: () => invoke<void>("download_and_install_update"),
+  downloadTvApkCache: () => invoke<string>("download_tv_apk_cache"),
+  sendTvApk: (peerIp: string, peerName: string) =>
+    invoke<string>("send_tv_apk", { peerIp, peerName }),
   focusMainWindow: () => invoke<void>("focus_main_window"),
   closeNotifyPopup: () => invoke<void>("close_notify_popup"),
 };

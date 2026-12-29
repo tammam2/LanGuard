@@ -20,7 +20,7 @@ object ApkInstaller {
      * Installs either a standard .apk or a split-APK .apks bundle using Android's PackageInstaller.
      */
     suspend fun installApkOrBundle(context: Context, uri: Uri, filename: String) {
-        if (!context.packageManager.canRequestPackageInstalls()) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
             withContext(Dispatchers.Main) {
                 Toast.makeText(
                     context,

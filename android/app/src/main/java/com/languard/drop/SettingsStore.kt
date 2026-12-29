@@ -9,10 +9,10 @@ import kotlinx.coroutines.flow.asStateFlow
 data class AppSettingsData(
     val deviceName: String,
     val receiveFolderUri: String? = null,
-    val receiveFolderLabel: String = "Downloads/LanGuard Drops",
+    val receiveFolderLabel: String = SettingsStore.DEFAULT_FOLDER_LABEL,
     val receivePolicy: String = "always_ask",      // "always_ask" | "auto_trusted" | "auto_all"
     val duplicatePolicy: String = "auto_rename",   // "auto_rename" | "overwrite"
-    val autoSortSubfolders: Boolean = true,
+    val autoSortSubfolders: Boolean = !BuildConfig.IS_TV,
     val keepScreenAwake: Boolean = true
 )
 
@@ -23,7 +23,8 @@ class SettingsStore(context: Context) {
     )
 
     companion object {
-        const val DEFAULT_FOLDER_LABEL = "Downloads/LanGuard Drops"
+        val DEFAULT_FOLDER_LABEL: String
+            get() = if (BuildConfig.IS_TV) "Downloads" else "Downloads/LanGuard Drops"
 
         fun defaultDeviceName(): String {
             val mfr = Build.MANUFACTURER.orEmpty().trim()
@@ -51,7 +52,7 @@ class SettingsStore(context: Context) {
                 ?: DEFAULT_FOLDER_LABEL,
             receivePolicy = prefs.getString("receive_policy", "always_ask") ?: "always_ask",
             duplicatePolicy = prefs.getString("duplicate_policy", "auto_rename") ?: "auto_rename",
-            autoSortSubfolders = prefs.getBoolean("auto_sort_subfolders", true),
+            autoSortSubfolders = prefs.getBoolean("auto_sort_subfolders", !BuildConfig.IS_TV),
             keepScreenAwake = prefs.getBoolean("keep_screen_awake", true)
         )
     }

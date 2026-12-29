@@ -49,6 +49,8 @@ pub struct PeerInfo {
     pub data_blocked: bool,
     pub active_games: Vec<ActiveGameServer>,
     pub last_seen_unix: i64,
+    #[serde(default)]
+    pub device_type: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

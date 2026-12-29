@@ -2,7 +2,8 @@ package com.languard.drop
 
 import android.net.Uri
 
-const val APP_VERSION = "2.0.2"
+val APP_VERSION: String
+    get() = BuildConfig.VERSION_NAME
 
 data class PeerDevice(
     val peerId: String,
@@ -10,8 +11,17 @@ data class PeerDevice(
     val hostname: String,
     val ip: String,
     val pingMs: Long? = null,
-    val lastSeenMs: Long = System.currentTimeMillis()
+    val lastSeenMs: Long = System.currentTimeMillis(),
+    val deviceType: String = "phone"
 )
+
+fun PeerDevice.isTv(): Boolean = deviceType.equals("tv", ignoreCase = true)
+
+fun PeerDevice.deviceBadgeLabel(): String = when {
+    isTv() -> "TV"
+    deviceType.equals("desktop", ignoreCase = true) || !hostname.equals("Android", ignoreCase = true) -> "PC"
+    else -> "Phone"
+}
 
 data class PendingIncomingTransfer(
     val transferId: String,

@@ -32,6 +32,7 @@ export interface PeerInfo {
   jitter_ms?: number | null;
   packet_loss_pct: number;
   data_blocked: boolean;
+  device_type?: string;
   active_games: ActiveGameServer[];
   last_seen_unix: number;
 }

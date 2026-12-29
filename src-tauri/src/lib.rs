@@ -340,6 +340,8 @@ pub fn run() {
             commands::relaunch_as_admin,
             commands::check_for_updates,
             commands::download_and_install_update,
+            commands::download_tv_apk_cache,
+            commands::send_tv_apk,
             commands::focus_main_window,
             commands::close_notify_popup,
         ])

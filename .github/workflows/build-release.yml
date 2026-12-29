@@ -15,6 +15,7 @@ jobs:
       version: ${{ steps.changes.outputs.version }}
       windows: ${{ steps.changes.outputs.windows }}
       android: ${{ steps.changes.outputs.android }}
+      tv: ${{ steps.changes.outputs.tv }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,6 +31,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] || ! git rev-parse HEAD~1 >/dev/null 2>&1; then
             echo "windows=true" >> "$GITHUB_OUTPUT"
             echo "android=true" >> "$GITHUB_OUTPUT"
+            echo "tv=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -39,15 +41,20 @@ jobs:
 
           WIN="false"
           AND="false"
+          TV="false"
           if echo "$CHANGED" | grep -Eq '^(src/|public/|src-tauri/|package\.json|vite\.config\.ts|tailwind\.config\.js|postcss\.config\.js|tsconfig|index\.html|assets/|installer/|\.github/workflows/)'; then
             WIN="true"
           fi
-          if echo "$CHANGED" | grep -Eq '^android/'; then
+          if echo "$CHANGED" | grep -Eq '^(android/app/src/phone/|android/app/src/main/|android/app/build\.gradle\.kts|android/build\.gradle\.kts|android/settings\.gradle\.kts|android/gradle\.properties|\.github/workflows/)'; then
             AND="true"
+          fi
+          if echo "$CHANGED" | grep -Eq '^(android/app/src/tv/|android/app/src/main/|android/app/build\.gradle\.kts|android/build\.gradle\.kts|android/settings\.gradle\.kts|android/gradle\.properties|\.github/workflows/)'; then
+            TV="true"
           fi
 
           echo "windows=$WIN" >> "$GITHUB_OUTPUT"
           echo "android=$AND" >> "$GITHUB_OUTPUT"
+          echo "tv=$TV" >> "$GITHUB_OUTPUT"
 
   build-android:
     runs-on: ubuntu-latest
@@ -68,24 +75,82 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build Android Release APK
+      - name: Build Android Phone Release APK
         working-directory: android
-        run: gradle assembleRelease --no-daemon
+        run: gradle assemblePhoneRelease --no-daemon
 
-      - name: Prepare APK Asset
+      - name: Prepare Phone APK Asset
         run: |
-          AND_VER=$(grep -m1 'versionName' android/app/build.gradle.kts | sed 's/.*"\(.*\)".*/\1/')
+          set -euo pipefail
+          PHONE_VER=$(awk '/create\("phone"\)/,/}/' android/app/build.gradle.kts | grep -m1 'versionName' | sed 's/.*"\(.*\)".*/\1/' || true)
+          if [ -z "$PHONE_VER" ]; then
+            echo "::error::Failed to extract phone versionName from android/app/build.gradle.kts"
+            exit 1
+          fi
+          PHONE_APK="android/app/build/outputs/apk/phone/release/app-phone-release.apk"
+          test -s "$PHONE_APK" || { echo "::error::Missing Phone APK: $PHONE_APK"; exit 1; }
           mkdir -p dist-apk
-          cp android/app/build/outputs/apk/release/app-release.apk "dist-apk/LanGuard-Android-v${AND_VER}.apk"
+          cp "$PHONE_APK" "dist-apk/LanGuard-Android-v${PHONE_VER}.apk"
+          ls -lh dist-apk/
 
-      - name: Upload Android APK to GitHub Release
+      - name: Upload Android Phone APK to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.detect-changes.outputs.version }}
           name: LanGuard v${{ needs.detect-changes.outputs.version }}
           make_latest: true
+          fail_on_unmatched_files: true
           files: |
             dist-apk/LanGuard-Android-v*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-tv:
+    runs-on: ubuntu-latest
+    needs: [ detect-changes ]
+    if: needs.detect-changes.outputs.tv == 'true'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Android TV Release APK
+        working-directory: android
+        run: gradle assembleTvRelease --no-daemon
+
+      - name: Prepare TV APK Asset
+        run: |
+          set -euo pipefail
+          TV_VER=$(awk '/create\("tv"\)/,/}/' android/app/build.gradle.kts | grep -m1 'versionName' | sed 's/.*"\(.*\)".*/\1/' || true)
+          if [ -z "$TV_VER" ]; then
+            echo "::error::Failed to extract tv versionName from android/app/build.gradle.kts"
+            exit 1
+          fi
+          TV_APK="android/app/build/outputs/apk/tv/release/app-tv-release.apk"
+          test -s "$TV_APK" || { echo "::error::Missing TV APK: $TV_APK"; exit 1; }
+          mkdir -p dist-apk
+          cp "$TV_APK" "dist-apk/LanGuard-TV-v${TV_VER}.apk"
+          ls -lh dist-apk/
+
+      - name: Upload Android TV APK to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.detect-changes.outputs.version }}
+          name: LanGuard v${{ needs.detect-changes.outputs.version }}
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: |
+            dist-apk/LanGuard-TV-v*.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -155,13 +220,14 @@ jobs:
 
   carry-forward-assets:
     runs-on: ubuntu-latest
-    needs: [ detect-changes, build-android, build-windows ]
+    needs: [ detect-changes, build-android, build-tv, build-windows ]
     if: >-
       always()
-      && (needs.detect-changes.outputs.windows == 'true' || needs.detect-changes.outputs.android == 'true')
+      && (needs.detect-changes.outputs.windows == 'true' || needs.detect-changes.outputs.android == 'true' || needs.detect-changes.outputs.tv == 'true')
       && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped')
       && (needs.build-android.result == 'success' || needs.build-android.result == 'skipped')
-      && (needs.detect-changes.outputs.windows != 'true' || needs.detect-changes.outputs.android != 'true')
+      && (needs.build-tv.result == 'success' || needs.build-tv.result == 'skipped')
+      && (needs.detect-changes.outputs.windows != 'true' || needs.detect-changes.outputs.android != 'true' || needs.detect-changes.outputs.tv != 'true')
     steps:
       - name: Carry forward unchanged platform assets to Latest release
         env:
@@ -169,9 +235,11 @@ jobs:
           TAG: v${{ needs.detect-changes.outputs.version }}
           WIN_BUILT: ${{ needs.detect-changes.outputs.windows }}
           AND_BUILT: ${{ needs.detect-changes.outputs.android }}
+          TV_BUILT: ${{ needs.detect-changes.outputs.tv }}
         run: |
           set -euo pipefail
-          mkdir -p carry
+          shopt -s nullglob
+          mkdir -p carry/phone carry/tv carry/win
           RELEASES_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20")
 
           if [ "$AND_BUILT" != "true" ]; then
@@ -180,15 +248,31 @@ jobs:
                 | select(.assets | any(.name | startswith("LanGuard-Android-v") and endswith(".apk")))][0]
               | .tag_name // empty')
             if [ -n "$PREV_AND_TAG" ]; then
-              echo "Carrying forward Android APK from $PREV_AND_TAG to $TAG..."
-              gh release download "$PREV_AND_TAG" -p "LanGuard-Android-v*.apk" -D carry/ || true
-              shopt -s nullglob
-              APK_FILES=(carry/*.apk)
+              echo "Carrying forward Android Phone APK from $PREV_AND_TAG to $TAG..."
+              gh release download "$PREV_AND_TAG" -p "LanGuard-Android-v*.apk" -D carry/phone/ || true
+              APK_FILES=(carry/phone/*.apk)
               if [ ${#APK_FILES[@]} -gt 0 ]; then
                 gh release upload "$TAG" "${APK_FILES[@]}" --clobber
               fi
             else
-              echo "No prior Android APK found to carry forward."
+              echo "No prior Android Phone APK found to carry forward."
+            fi
+          fi
+
+          if [ "$TV_BUILT" != "true" ]; then
+            PREV_TV_TAG=$(echo "$RELEASES_JSON" | jq -r --arg tag "$TAG" '
+              [.[] | select(.draft == false and .tag_name != $tag)
+                | select(.assets | any(.name | startswith("LanGuard-TV-v") and endswith(".apk")))][0]
+              | .tag_name // empty')
+            if [ -n "$PREV_TV_TAG" ]; then
+              echo "Carrying forward Android TV APK from $PREV_TV_TAG to $TAG..."
+              gh release download "$PREV_TV_TAG" -p "LanGuard-TV-v*.apk" -D carry/tv/ || true
+              TV_FILES=(carry/tv/*.apk)
+              if [ ${#TV_FILES[@]} -gt 0 ]; then
+                gh release upload "$TAG" "${TV_FILES[@]}" --clobber
+              fi
+            else
+              echo "No prior Android TV APK found to carry forward."
             fi
           fi
 
@@ -199,9 +283,8 @@ jobs:
               | .tag_name // empty')
             if [ -n "$PREV_WIN_TAG" ]; then
               echo "Carrying forward Windows assets from $PREV_WIN_TAG to $TAG..."
-              gh release download "$PREV_WIN_TAG" -p "LanGuard-Windows-v*.exe" -p "LanGuard.exe" -D carry/ || true
-              shopt -s nullglob
-              WIN_FILES=(carry/*.exe)
+              gh release download "$PREV_WIN_TAG" -p "LanGuard-Windows-v*.exe" -p "LanGuard.exe" -D carry/win/ || true
+              WIN_FILES=(carry/win/*.exe)
               if [ ${#WIN_FILES[@]} -gt 0 ]; then
                 gh release upload "$TAG" "${WIN_FILES[@]}" --clobber
               fi

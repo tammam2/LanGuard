@@ -10,10 +10,34 @@ android {
 
     defaultConfig {
         applicationId = "com.languard.drop"
-        minSdk = 26
+        minSdk = 21
         targetSdk = 35
-        versionCode = 202
-        versionName = "2.0.2"
+    }
+
+    flavorDimensions += "device"
+    productFlavors {
+        create("phone") {
+            dimension = "device"
+            applicationId = "com.languard.drop"
+            minSdk = 26
+            versionCode = 203
+            versionName = "2.0.3"
+            buildConfigField("boolean", "IS_TV", "false")
+            buildConfigField("String", "DEVICE_TYPE", "\"phone\"")
+            buildConfigField("String", "APK_ASSET_PREFIX", "\"LanGuard-Android-v\"")
+            buildConfigField("String", "APK_DOWNLOAD_PREFIX", "\"LanGuard-Drop-v\"")
+        }
+        create("tv") {
+            dimension = "device"
+            applicationId = "com.languard.drop.tv"
+            minSdk = 21
+            versionCode = 203
+            versionName = "2.0.3"
+            buildConfigField("boolean", "IS_TV", "true")
+            buildConfigField("String", "DEVICE_TYPE", "\"tv\"")
+            buildConfigField("String", "APK_ASSET_PREFIX", "\"LanGuard-TV-v\"")
+            buildConfigField("String", "APK_DOWNLOAD_PREFIX", "\"LanGuard-TV-v\"")
+        }
     }
 
     signingConfigs {
@@ -22,6 +46,8 @@ android {
             storePassword = "languard2026"
             keyAlias = "languard"
             keyPassword = "languard2026"
+            enableV1Signing = true
+            enableV2Signing = true
         }
     }
 
@@ -48,6 +74,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

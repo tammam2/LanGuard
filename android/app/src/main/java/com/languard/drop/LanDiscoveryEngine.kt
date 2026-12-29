@@ -126,6 +126,9 @@ class LanDiscoveryEngine(
                         if (remoteId.isEmpty() || remoteId == peerId) continue
                         val username = obj.optString("username", senderIp)
                         val hostname = obj.optString("hostname", "LAN Device")
+                        val rawDeviceType = obj.optString("device_type", "")
+                        val deviceType = rawDeviceType.takeIf { it.isNotBlank() }
+                            ?: if (hostname.equals("Android", ignoreCase = true)) "phone" else "desktop"
                         val existing = peerMap[remoteId]
                         peerMap[remoteId] = PeerDevice(
                             peerId = remoteId,
@@ -133,7 +136,8 @@ class LanDiscoveryEngine(
                             hostname = hostname,
                             ip = senderIp,
                             pingMs = existing?.pingMs,
-                            lastSeenMs = System.currentTimeMillis()
+                            lastSeenMs = System.currentTimeMillis(),
+                            deviceType = deviceType
                         )
                         publishPeers()
                     } catch (_: Exception) {
@@ -260,6 +264,7 @@ class LanDiscoveryEngine(
             put("peer_id", peerId)
             put("username", deviceNameProvider())
             put("hostname", "Android")
+            put("device_type", BuildConfig.DEVICE_TYPE)
             put("local_ip", info.ip)
             put("data_blocked", false)
             put("active_games", JSONArray())

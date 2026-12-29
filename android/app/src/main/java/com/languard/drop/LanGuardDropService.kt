@@ -221,6 +221,9 @@ class LanGuardDropService : Service() {
         }
     }
 
+    private fun immutablePiFlag(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+
     private fun openAppPendingIntent(): PendingIntent {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -229,7 +232,7 @@ class LanGuardDropService : Service() {
             this,
             100,
             openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT or immutablePiFlag()
         )
     }
 
@@ -241,7 +244,7 @@ class LanGuardDropService : Service() {
             this,
             101,
             exitIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT or immutablePiFlag()
         )
     }
 
@@ -310,13 +313,13 @@ class LanGuardDropService : Service() {
             this,
             201,
             allowIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT or immutablePiFlag()
         )
         val rejectPi = PendingIntent.getService(
             this,
             202,
             rejectIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT or immutablePiFlag()
         )
 
         val title = if ((req.batchTotal ?: 1L) > 1L) {
