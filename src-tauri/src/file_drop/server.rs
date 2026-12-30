@@ -1,52 +1,104 @@
+use super::approval::resolve_incoming_approval;
+use super::compress::should_compress_filename;
 use super::controls::upsert_transfer;
 use super::helpers::{
-    part_file_path, sanitize_leaf_name, sort_category_for_filename, text_preview,
+    collect_existing_skip_files, part_file_path, resolve_dest_path, sanitize_leaf_name,
+    sort_category_for_filename, text_preview,
 };
-use super::protocol::{DropAck, DropHeader, FILE_DROP_PORT};
-use super::receive::{receive_folder, receive_single_file, ReceiveTarget};
-use crate::models::{FileTransferProgress, PendingIncomingTransfer, UiEvent};
+use super::protocol::{
+    read_bounded_line, DropAck, DropHeader, CONNECT_TIMEOUT, FILE_DROP_PORT, HEADER_READ_TIMEOUT,
+    MAX_HEADER_LINE_BYTES,
+};
+use super::receive::{receive_single_file, ReceiveTarget};
+use super::receive_folder::receive_folder;
+use crate::models::FileTransferProgress;
 use crate::state::AppState;
-use anyhow::Result;
-use chrono::Utc;
-use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::tcp::OwnedReadHalf;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use anyhow::{anyhow, Result};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 
 pub fn spawn_file_drop_server(state: AppState) {
+    let plain_state = state.clone();
     tokio::spawn(async move {
         let listener = match TcpListener::bind(("0.0.0.0", FILE_DROP_PORT)).await {
             Ok(l) => l,
             Err(_) => return,
         };
-
         loop {
             let Ok((stream, addr)) = listener.accept().await else {
                 continue;
             };
-            let st = state.clone();
+            let st = plain_state.clone();
             tokio::spawn(async move {
-                let _ = handle_incoming_drop(st, stream, addr.ip().to_string()).await;
+                let allow_plain = st.inner.read().await.settings.allow_legacy_plaintext;
+                if !allow_plain {
+                    return;
+                }
+                let _ = stream.set_nodelay(true);
+                let (read_half, write_half) = stream.into_split();
+                let _ =
+                    handle_incoming_drop(st, read_half, write_half, addr.ip().to_string()).await;
             });
         }
     });
+
+    if let Some(ref id) = state.tls_identity {
+        if let Ok(cfg) = crate::lan_tls::build_server_config(id) {
+            let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
+            let tls_state = state;
+            tokio::spawn(async move {
+                let listener =
+                    match TcpListener::bind(("0.0.0.0", crate::lan_tls::TLS_DROP_PORT)).await {
+                        Ok(l) => l,
+                        Err(_) => return,
+                    };
+                loop {
+                    let Ok((stream, addr)) = listener.accept().await else {
+                        continue;
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let st = tls_state.clone();
+                    let acc = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(Ok(tls_stream)) =
+                            tokio::time::timeout(CONNECT_TIMEOUT, acc.accept(stream)).await
+                        else {
+                            return;
+                        };
+                        let (read_half, write_half) = tokio::io::split(tls_stream);
+                        let _ =
+                            handle_incoming_drop(st, read_half, write_half, addr.ip().to_string())
+                                .await;
+                    });
+                }
+            });
+        }
+    }
 }
 
-async fn handle_incoming_drop(
-    state: AppState,
-    stream: TcpStream,
-    peer_ip: String,
-) -> Result<()> {
-    let _ = stream.set_nodelay(true);
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
+async fn send_ack<W: AsyncWrite + Unpin>(write_half: &mut W, ack: &DropAck) -> Result<()> {
+    let ack_line = format!("{}\n", serde_json::to_string(ack)?);
+    let _ = write_half.write_all(ack_line.as_bytes()).await;
+    let _ = write_half.flush().await;
+    Ok(())
+}
 
-    let mut header_line = String::new();
-    let n = reader.read_line(&mut header_line).await?;
-    if n == 0 {
+async fn handle_incoming_drop<R, W>(
+    state: AppState,
+    read_half: R,
+    mut write_half: W,
+    peer_ip: String,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let mut reader = BufReader::new(read_half);
+    let Some(header_line) =
+        read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES, HEADER_READ_TIMEOUT).await?
+    else {
         return Ok(());
-    }
+    };
 
     let header: DropHeader = serde_json::from_str(header_line.trim())?;
     let is_folder = header.kind == "folder";
@@ -60,7 +112,6 @@ async fn handle_incoming_drop(
         )
     };
 
-    // Determine target base folder and check for existing .lgpart resume offset
     let settings = state.inner.read().await.settings.clone();
     let drops_root = state.effective_drops_dir().await;
     let base_dir = if !is_folder && !is_text && settings.auto_sort_subfolders {
@@ -79,40 +130,72 @@ async fn handle_incoming_drop(
         0
     };
 
-    // Approval logic: auto-accept if retry with existing partial file, text, trusted IP, batch, or auto_all
-    let accepted = if should_auto_accept(
+    let accepted = resolve_incoming_approval(
         &state,
         &header,
-        &peer_ip,
+        &safe_name,
+        is_folder,
         is_text,
+        &peer_ip,
         &settings.receive_policy,
         existing_part_len,
     )
-    .await
-    {
-        true
-    } else {
-        request_user_approval(&state, &header, &safe_name, is_folder, &peer_ip).await
-    };
+    .await;
 
-    let resume_offset = if accepted && !is_folder && !is_text {
+    if !accepted {
+        if header.require_ack {
+            send_ack(
+                &mut write_half,
+                &DropAck {
+                    accepted: false,
+                    resume_offset: 0,
+                    skip_files: Vec::new(),
+                    compression: None,
+                },
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+
+    let resume_offset = if !is_folder && !is_text {
         existing_part_len
     } else {
         0
     };
+    let folder_dest = if is_folder {
+        if header.is_retry && drops_root.join(&safe_name).exists() {
+            drops_root.join(&safe_name)
+        } else {
+            resolve_dest_path(&drops_root, &safe_name, &settings.duplicate_policy)
+        }
+    } else {
+        drops_root.clone()
+    };
+    let skip_files = if is_folder && !header.folder_manifest.is_empty() {
+        collect_existing_skip_files(&folder_dest, &header.folder_manifest)
+    } else {
+        Vec::new()
+    };
+    let use_deflate = !is_text
+        && header.compression.as_deref() == Some("deflate")
+        && settings.compression_mode == "auto"
+        && (is_folder
+            || (!header.is_retry
+                && existing_part_len == 0
+                && should_compress_filename(&safe_name)));
 
     if header.require_ack {
-        let ack = DropAck {
-            accepted,
-            resume_offset,
-        };
-        let ack_line = format!("{}\n", serde_json::to_string(&ack)?);
-        let _ = write_half.write_all(ack_line.as_bytes()).await;
-        let _ = write_half.flush().await;
-    }
-
-    if !accepted {
-        return Ok(());
+        send_ack(
+            &mut write_half,
+            &DropAck {
+                accepted: true,
+                resume_offset,
+                skip_files: skip_files.clone(),
+                compression: use_deflate.then(|| "deflate".to_string()),
+            },
+        )
+        .await?;
     }
 
     if is_text {
@@ -121,11 +204,14 @@ async fn handle_incoming_drop(
 
     let target = ReceiveTarget {
         base_dir,
-        drops_root,
+        folder_dest,
         part_path,
         safe_name,
         duplicate_policy: settings.duplicate_policy,
         resume_offset,
+        skip_files,
+        use_deflate,
+        max_transfer_mbps: settings.max_transfer_mbps,
     };
 
     if !is_folder {
@@ -135,97 +221,17 @@ async fn handle_incoming_drop(
     }
 }
 
-async fn should_auto_accept(
+async fn receive_text_snippet<R: AsyncRead + Unpin + Send>(
     state: &AppState,
-    header: &DropHeader,
-    peer_ip: &str,
-    is_text: bool,
-    receive_policy: &str,
-    existing_part_len: u64,
-) -> bool {
-    if !header.require_ack || is_text || receive_policy == "auto_all" {
-        return true;
-    }
-    if header.is_retry && existing_part_len > 0 {
-        return true;
-    }
-    let now = Utc::now().timestamp();
-    let auto_trusted_ip = {
-        let map = state.auto_accept_ips.lock().await;
-        map.get(peer_ip).map(|&exp| exp > now).unwrap_or(false)
-    };
-    if auto_trusted_ip {
-        return true;
-    }
-    if let Some(ref bid) = header.batch_id {
-        let map = state.accepted_batches.lock().await;
-        map.get(bid).map(|&exp| exp > now).unwrap_or(false)
-    } else {
-        false
-    }
-}
-
-async fn request_user_approval(
-    state: &AppState,
-    header: &DropHeader,
-    safe_name: &str,
-    is_folder: bool,
-    peer_ip: &str,
-) -> bool {
-    let pending = PendingIncomingTransfer {
-        transfer_id: header.transfer_id.clone(),
-        batch_id: header.batch_id.clone(),
-        batch_total: header.batch_total,
-        filename: safe_name.to_string(),
-        is_folder,
-        total_bytes: header.size,
-        file_count: header.file_count,
-        sender_name: header.sender_name.clone(),
-        sender_ip: peer_ip.to_string(),
-    };
-
-    let (tx, rx) = oneshot::channel();
-    state
-        .pending_approvals
-        .lock()
-        .await
-        .insert(header.transfer_id.clone(), tx);
-    {
-        let mut s = state.inner.write().await;
-        s.pending_incoming.push(pending.clone());
-    }
-    state.emit_ui(UiEvent::IncomingTransfer(pending));
-
-    let decision = tokio::time::timeout(Duration::from_secs(90), rx)
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or(false);
-
-    state.pending_approvals.lock().await.remove(&header.transfer_id);
-    let remaining_empty = {
-        let mut s = state.inner.write().await;
-        s.pending_incoming
-            .retain(|p| p.transfer_id != header.transfer_id);
-        s.pending_incoming.is_empty()
-    };
-    if remaining_empty {
-        state.emit_ui(UiEvent::PendingCleared);
-    } else {
-        state.emit_ui(UiEvent::StateChanged);
-    }
-    decision
-}
-
-async fn receive_text_snippet(
-    state: &AppState,
-    reader: &mut BufReader<OwnedReadHalf>,
+    reader: &mut BufReader<R>,
     header: &DropHeader,
     peer_ip: &str,
 ) -> Result<()> {
     let max_len = (header.size as usize).min(2 * 1024 * 1024);
     let mut buf = vec![0u8; max_len];
-    reader.read_exact(&mut buf).await?;
+    tokio::time::timeout(HEADER_READ_TIMEOUT, reader.read_exact(&mut buf))
+        .await
+        .map_err(|_| anyhow!("Timed out reading text snippet"))??;
     let text = String::from_utf8_lossy(&buf).to_string();
     let progress = FileTransferProgress {
         transfer_id: header.transfer_id.clone(),

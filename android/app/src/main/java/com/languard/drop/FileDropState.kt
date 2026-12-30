@@ -18,8 +18,10 @@ internal class FileDropState(
     val pendingIncoming: StateFlow<List<PendingIncomingTransfer>> = _pendingIncoming.asStateFlow()
 
     val approvalChannels = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    val pendingBatchApprovals = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
     val autoAcceptUntilMs = ConcurrentHashMap<String, Long>()
     val acceptedBatches = ConcurrentHashMap<String, Long>()
+    val rejectedBatches = ConcurrentHashMap<String, Long>()
     val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
     val pauseFlags = ConcurrentHashMap<String, AtomicBoolean>()
     val activeSockets = ConcurrentHashMap<String, Socket>()
@@ -34,10 +36,13 @@ internal class FileDropState(
         _pendingIncoming.value = _pendingIncoming.value.filterNot { it.transferId == transferId }
     }
 
-    fun onPeerControl(transferId: String, action: String) {
+    fun onPeerControl(senderIp: String, transferId: String, action: String) {
+        val existing = _transfers.value.firstOrNull { it.transferId == transferId } ?: return
+        if (existing.peerIp.isNotBlank() && senderIp.isNotBlank() && existing.peerIp.trim() != senderIp.trim()) {
+            return
+        }
         when (action) {
             "pause" -> {
-                val existing = _transfers.value.firstOrNull { it.transferId == transferId } ?: return
                 upsertTransfer(
                     existing.copy(
                         peerPaused = true,
@@ -47,7 +52,6 @@ internal class FileDropState(
                 )
             }
             "resume" -> {
-                val existing = _transfers.value.firstOrNull { it.transferId == transferId } ?: return
                 upsertTransfer(existing.copy(peerPaused = false))
             }
             "cancel" -> {
@@ -81,13 +85,18 @@ internal class FileDropState(
 
     fun respondToIncoming(transferId: String, accept: Boolean, trustSender5Min: Boolean = false) {
         val pending = _pendingIncoming.value.find { it.transferId == transferId }
-        if (accept && pending != null) {
-            val now = System.currentTimeMillis()
-            if (trustSender5Min) {
+        val now = System.currentTimeMillis()
+        if (pending != null) {
+            if (accept && trustSender5Min) {
                 autoAcceptUntilMs[pending.senderIp] = now + FileDropProtocol.TRUST_WINDOW_MS
             }
             if (!pending.batchId.isNullOrBlank()) {
-                acceptedBatches[pending.batchId] = now + FileDropProtocol.BATCH_TRUST_WINDOW_MS
+                if (accept) {
+                    acceptedBatches[pending.batchId] = now + FileDropProtocol.BATCH_TRUST_WINDOW_MS
+                } else {
+                    rejectedBatches[pending.batchId] = now + FileDropProtocol.REJECTED_BATCH_WINDOW_MS
+                }
+                pendingBatchApprovals.remove(pending.batchId)?.complete(accept)
             }
         }
         approvalChannels.remove(transferId)?.complete(accept)

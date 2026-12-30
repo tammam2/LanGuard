@@ -64,7 +64,7 @@ pub(super) fn install_lan_firewall_rules() {
     );
     manage_fw_rule(
         "LanGuard-Temp-FileDrop-In",
-        Some((NET_FW_IP_PROTOCOL_TCP.0, Some("45457,45458"), true)),
+        Some((NET_FW_IP_PROTOCOL_TCP.0, Some("45457,45458,45460"), true)),
     );
 }
 

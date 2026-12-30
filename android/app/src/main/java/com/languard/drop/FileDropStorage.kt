@@ -24,8 +24,39 @@ internal class FileDropStorage(
     private val context: Context,
     private val settingsStore: SettingsStore
 ) {
-    data class DestFileHandle(val output: OutputStream, val uri: Uri?)
+    data class DestFileHandle(
+        val output: OutputStream,
+        val uri: Uri?,
+        val rawFile: File? = null,
+        val docFile: DocumentFile? = null
+    )
     data class FolderDocEntry(val uri: Uri, val relPath: String, val size: Long)
+
+    fun folderRootFileLegacy(folderName: String): File? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return null
+        if (!settingsStore.current.receiveFolderUri.isNullOrBlank()) return null
+        @Suppress("DEPRECATION")
+        val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val base = if (BuildConfig.IS_TV) downloadsDir else File(downloadsDir, "LanGuard Drops")
+        return File(base, sanitizeName(folderName))
+    }
+
+    fun deleteHandleSafely(handle: DestFileHandle) {
+        try {
+            handle.rawFile?.let { f ->
+                if (f.exists()) f.delete()
+                return
+            }
+            handle.docFile?.let { df ->
+                if (df.exists()) df.delete()
+                return
+            }
+            handle.uri?.let { u ->
+                context.contentResolver.delete(u, null, null)
+            }
+        } catch (_: Exception) {
+        }
+    }
 
     fun partFileFor(transferId: String): File {
         val dir = File(context.cacheDir, "lgparts").apply { mkdirs() }
@@ -54,17 +85,61 @@ internal class FileDropStorage(
         null
     }
 
+    fun sanitizeName(raw: String, fallback: String = "received_file"): String =
+        FileDropProtocol.sanitizeFileName(raw, fallback)
+
+    fun findSkipFilesForFolder(folderName: String, manifest: List<Pair<String, Long>>): List<String> {
+        if (manifest.isEmpty()) return emptyList()
+        val settings = settingsStore.current
+        if (!settings.receiveFolderUri.isNullOrBlank()) return emptyList()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return emptyList()
+        @Suppress("DEPRECATION")
+        val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val root = File(if (BuildConfig.IS_TV) downloadsDir else File(downloadsDir, "LanGuard Drops"), sanitizeName(folderName))
+        if (!root.isDirectory) return emptyList()
+        val skips = mutableListOf<String>()
+        for ((relPath, expectedSize) in manifest) {
+            val parts = sanitizeRelPath(relPath)
+            if (parts.isEmpty()) continue
+            var target = root
+            for (part in parts) {
+                target = File(target, part)
+            }
+            if (target.isFile && target.length() == expectedSize) {
+                skips.add(relPath)
+            }
+        }
+        return skips
+    }
+
     /**
-     * Preserves Arabic and all Unicode characters!
-     * Only removes filesystem-illegal characters (slashes, quotes, wildcards, control chars).
+     * Opens a temp sibling file directly in the destination folder on legacy API 21-28 storage
+     * so single-file transfers can rename into place without copying twice via cacheDir.
      */
-    fun sanitizeName(raw: String, fallback: String = "received_file"): String {
-        val leaf = raw.replace('\\', '/').substringAfterLast('/').trim()
-        val clean = leaf
-            .replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001F]"), "_")
-            .trim()
-            .trimEnd('.')
-        return if (clean.isBlank() || clean == "." || clean == "..") fallback else clean
+    fun openDirectTempFileIfAvailable(subFolder: String?, filename: String): Pair<File, File>? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return null
+        if (!settingsStore.current.receiveFolderUri.isNullOrBlank()) return null
+        return try {
+            @Suppress("DEPRECATION")
+            val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val base = if (BuildConfig.IS_TV) downloadsDir else File(downloadsDir, "LanGuard Drops")
+            val dir = if (!subFolder.isNullOrBlank()) File(base, subFolder) else base
+            dir.mkdirs()
+            val cleanName = sanitizeName(filename)
+            var finalFile = File(dir, cleanName)
+            if (finalFile.exists() && settingsStore.current.duplicatePolicy != "overwrite") {
+                val (stem, ext) = splitStemExt(cleanName)
+                var idx = 1
+                while (File(dir, "$stem ($idx)$ext").exists() && idx < 500) {
+                    idx++
+                }
+                finalFile = File(dir, "$stem ($idx)$ext")
+            }
+            val tempFile = File(dir, ".lg_${UUID.randomUUID().toString().take(8)}.tmp")
+            tempFile to finalFile
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun sanitizeRelPath(raw: String): List<String> {
@@ -272,7 +347,18 @@ internal class FileDropStorage(
             ?: throw IllegalStateException("Cannot create file $finalName in custom folder")
         val out = context.contentResolver.openOutputStream(created.uri)
             ?: throw IllegalStateException("Cannot open output stream for $finalName")
-        return DestFileHandle(BufferedOutputStream(out, FileDropProtocol.CHUNK_SIZE), created.uri)
+        return DestFileHandle(
+            BufferedOutputStream(out, FileDropProtocol.CHUNK_SIZE),
+            created.uri,
+            rawFile = null,
+            docFile = created
+        )
+    }
+
+    fun fileToUri(file: File): Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    } else {
+        Uri.fromFile(file)
     }
 
     private fun openLegacyFileOutput(
@@ -294,11 +380,10 @@ internal class FileDropStorage(
             }
             file = File(dir, "$stem ($idx)$ext")
         }
-        val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        } else {
-            Uri.fromFile(file)
-        }
-        return DestFileHandle(BufferedOutputStream(FileOutputStream(file), FileDropProtocol.CHUNK_SIZE), uri)
+        return DestFileHandle(
+            BufferedOutputStream(FileOutputStream(file), FileDropProtocol.CHUNK_SIZE),
+            fileToUri(file),
+            rawFile = file
+        )
     }
 }

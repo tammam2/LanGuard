@@ -282,6 +282,9 @@ fun TvDropScreen(
                     onDuplicatePolicyChange = { d -> settingsStore.update { it.copy(duplicatePolicy = d) } },
                     onAutoSortChange = { enabled -> settingsStore.update { it.copy(autoSortSubfolders = enabled) } },
                     onKeepScreenAwakeChange = { enabled -> settingsStore.update { it.copy(keepScreenAwake = enabled) } },
+                    onSpeedCapChange = { cap -> settingsStore.update { it.copy(maxTransferMbps = cap) } },
+                    onCompressionModeChange = { mode -> settingsStore.update { it.copy(compressionMode = mode) } },
+                    onLegacyPlaintextChange = { allow -> settingsStore.update { it.copy(allowLegacyPlaintext = allow) } },
                     onExitClick = { LanGuardDropService.stopAndExit(context) }
                 )
             }

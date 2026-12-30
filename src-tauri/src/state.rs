@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
+use tokio::sync::{broadcast, oneshot, watch, Mutex, RwLock};
 use uuid::Uuid;
 
 pub struct InnerState {
@@ -41,10 +41,14 @@ pub struct AppState {
     pub hotspot_stop: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
     pub self_share_stop: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     pub pending_approvals: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    pub pending_batch_approvals: Arc<Mutex<HashMap<String, watch::Sender<Option<bool>>>>>,
     pub auto_accept_ips: Arc<Mutex<HashMap<String, i64>>>,
     pub accepted_batches: Arc<Mutex<HashMap<String, i64>>>,
+    pub rejected_batches: Arc<Mutex<HashMap<String, i64>>>,
     pub cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub pause_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub tls_identity: Option<Arc<crate::lan_tls::TlsIdentity>>,
+    pub browser_upload_pin: Arc<RwLock<String>>,
     pub ui_tx: broadcast::Sender<UiEvent>,
     pub rt: Arc<tokio::runtime::Runtime>,
 }
@@ -57,7 +61,14 @@ impl AppState {
         let settings = load_settings();
         let username = settings.device_name.clone();
         let profiles = crate::profiles::load_profiles();
-        let (ui_tx, _) = broadcast::channel(128);
+        let (ui_tx, _) = broadcast::channel(512);
+        let tls_identity = crate::lan_tls::load_or_create_identity().ok().map(Arc::new);
+        let pin_uuid = Uuid::new_v4();
+        let pin_bytes = pin_uuid.as_bytes();
+        let browser_pin = format!(
+            "{:04}",
+            u16::from_be_bytes([pin_bytes[0], pin_bytes[1]]) % 10_000
+        );
 
         let inner = InnerState {
             peer_id: Uuid::new_v4().to_string(),
@@ -94,10 +105,14 @@ impl AppState {
             hotspot_stop: Arc::new(Mutex::new(None)),
             self_share_stop: Arc::new(Mutex::new(None)),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            pending_batch_approvals: Arc::new(Mutex::new(HashMap::new())),
             auto_accept_ips: Arc::new(Mutex::new(HashMap::new())),
             accepted_batches: Arc::new(Mutex::new(HashMap::new())),
+            rejected_batches: Arc::new(Mutex::new(HashMap::new())),
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
             pause_flags: Arc::new(Mutex::new(HashMap::new())),
+            tls_identity,
+            browser_upload_pin: Arc::new(RwLock::new(browser_pin)),
             ui_tx,
             rt,
         }
@@ -118,6 +133,7 @@ impl AppState {
     }
 
     pub async fn snapshot(&self) -> AppSnapshot {
+        let upload_pin = self.browser_upload_pin.read().await.clone();
         let s = self.inner.read().await;
         let mut peers: Vec<PeerInfo> = s.peers.values().cloned().collect();
         peers.sort_by(|a, b| a.username.to_lowercase().cmp(&b.username.to_lowercase()));
@@ -150,6 +166,11 @@ impl AppState {
             settings: s.settings.clone(),
             effective_drops_folder: eff_dir,
             update: s.update.clone(),
+            browser_upload_pin: if s.settings.allow_browser_uploads {
+                Some(upload_pin)
+            } else {
+                None
+            },
         }
     }
 }

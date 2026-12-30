@@ -47,3 +47,30 @@ pub fn compute_subnet_broadcast(ip_str: &str, prefix: u8) -> Option<Ipv4Addr> {
     };
     Some(Ipv4Addr::from(ip_u32 | !mask))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::compute_subnet_broadcast;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn compute_subnet_broadcast_handles_common_prefixes() {
+        assert_eq!(
+            compute_subnet_broadcast("192.168.43.15", 24),
+            Some(Ipv4Addr::new(192, 168, 43, 255))
+        );
+        assert_eq!(
+            compute_subnet_broadcast("10.0.5.9", 16),
+            Some(Ipv4Addr::new(10, 0, 255, 255))
+        );
+        assert_eq!(
+            compute_subnet_broadcast("192.168.1.42", 32),
+            Some(Ipv4Addr::new(192, 168, 1, 42))
+        );
+        assert_eq!(
+            compute_subnet_broadcast("192.168.1.42", 0),
+            Some(Ipv4Addr::new(255, 255, 255, 255))
+        );
+        assert_eq!(compute_subnet_broadcast("not-an-ip", 24), None);
+    }
+}

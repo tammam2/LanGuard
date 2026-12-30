@@ -298,6 +298,11 @@ internal fun SettingsTabContent(
             }
         }
 
+        // Transfer Speed Cap, Compression & LAN TLS Security
+        item {
+            PhoneTransferSettingsCard(settings = settings)
+        }
+
         // SUBTLE CREATOR WATERMARK
         item {
             CreatorWatermark()

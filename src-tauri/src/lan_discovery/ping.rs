@@ -1,4 +1,5 @@
 use super::{create_reusable_udp, PING_PORT};
+use crate::lan_fixer::refresh_adapters_in_state;
 use crate::models::UiEvent;
 use crate::state::AppState;
 use chrono::Utc;
@@ -29,25 +30,35 @@ fn round_tenth(val: f64) -> f64 {
 }
 
 /// App-Level UDP Ping Responder & Prober (bypasses Windows ICMP blocks & VPNs).
+/// Auto-rebinds every 1.5s on transient socket/Wi-Fi errors.
 pub(super) fn spawn_ping_task(state: AppState) {
     tokio::spawn(async move {
-        let sock = match create_reusable_udp(Ipv4Addr::UNSPECIFIED, PING_PORT) {
-            Ok(s) => Arc::new(s),
-            Err(_) => return,
-        };
+        let mut seq: u64 = 1;
+        loop {
+            let sock = match create_reusable_udp(Ipv4Addr::UNSPECIFIED, PING_PORT) {
+                Ok(s) => Arc::new(s),
+                Err(_) => {
+                    let _ = refresh_adapters_in_state(&state).await;
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    continue;
+                }
+            };
 
-        let pending: Arc<Mutex<HashMap<(String, u64), Instant>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let stats: Arc<Mutex<HashMap<String, PingStat>>> = Arc::new(Mutex::new(HashMap::new()));
+            let pending: Arc<Mutex<HashMap<(String, u64), Instant>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let stats: Arc<Mutex<HashMap<String, PingStat>>> =
+                Arc::new(Mutex::new(HashMap::new()));
 
-        let recv_sock = sock.clone();
-        let recv_pending = pending.clone();
-        let recv_stats = stats.clone();
-        let recv_state = state.clone();
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 2048];
-            loop {
-                if let Ok((len, src)) = recv_sock.recv_from(&mut buf).await {
+            let recv_sock = sock.clone();
+            let recv_pending = pending.clone();
+            let recv_stats = stats.clone();
+            let recv_state = state.clone();
+            let recv_handle = tokio::spawn(async move {
+                let mut buf = vec![0u8; 2048];
+                loop {
+                    let Ok((len, src)) = recv_sock.recv_from(&mut buf).await else {
+                        break;
+                    };
                     if let Ok(pkt) = serde_json::from_slice::<PingPacket>(&buf[..len]) {
                         if pkt.kind == "req" {
                             let my_id = recv_state.inner.read().await.peer_id.clone();
@@ -105,49 +116,55 @@ pub(super) fn spawn_ping_task(state: AppState) {
                         }
                     }
                 }
-            }
-        });
+            });
 
-        let mut seq: u64 = 1;
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
-        loop {
-            interval.tick().await;
-            let (my_id, targets): (String, Vec<(String, String)>) = {
-                let s = state.inner.read().await;
-                (
-                    s.peer_id.clone(),
-                    s.peers
-                        .values()
-                        .map(|p| (p.peer_id.clone(), p.ip.clone()))
-                        .collect(),
-                )
-            };
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                interval.tick().await;
+                if recv_handle.is_finished() {
+                    break;
+                }
+                let (my_id, targets): (String, Vec<(String, String)>) = {
+                    let s = state.inner.read().await;
+                    (
+                        s.peer_id.clone(),
+                        s.peers
+                            .values()
+                            .map(|p| (p.peer_id.clone(), p.ip.clone()))
+                            .collect(),
+                    )
+                };
 
-            pending
-                .lock()
-                .await
-                .retain(|_, t| t.elapsed() < Duration::from_secs(6));
+                pending
+                    .lock()
+                    .await
+                    .retain(|_, t| t.elapsed() < Duration::from_secs(6));
 
-            for (peer_id, ip) in targets {
-                if let Ok(parsed) = ip.parse::<Ipv4Addr>() {
-                    let req = PingPacket {
-                        kind: "req".to_string(),
-                        peer_id: my_id.clone(),
-                        seq,
-                        sent_ms: Utc::now().timestamp_millis(),
-                    };
-                    if let Ok(bytes) = serde_json::to_vec(&req) {
-                        let dest = SocketAddr::new(IpAddr::V4(parsed), PING_PORT);
-                        pending
-                            .lock()
-                            .await
-                            .insert((peer_id.clone(), seq), Instant::now());
-                        stats.lock().await.entry(peer_id).or_default().sent += 1;
-                        let _ = sock.send_to(&bytes, dest).await;
+                for (peer_id, ip) in targets {
+                    if let Ok(parsed) = ip.parse::<Ipv4Addr>() {
+                        let req = PingPacket {
+                            kind: "req".to_string(),
+                            peer_id: my_id.clone(),
+                            seq,
+                            sent_ms: Utc::now().timestamp_millis(),
+                        };
+                        if let Ok(bytes) = serde_json::to_vec(&req) {
+                            let dest = SocketAddr::new(IpAddr::V4(parsed), PING_PORT);
+                            pending
+                                .lock()
+                                .await
+                                .insert((peer_id.clone(), seq), Instant::now());
+                            stats.lock().await.entry(peer_id).or_default().sent += 1;
+                            let _ = sock.send_to(&bytes, dest).await;
+                        }
                     }
                 }
+                seq = seq.wrapping_add(1);
             }
-            seq = seq.wrapping_add(1);
+
+            recv_handle.abort();
+            let _ = refresh_adapters_in_state(&state).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
         }
     });
 }

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
   AppSnapshot,
+  CertInfo,
   FileTransferProgress,
   GameProfile,
   HotspotStatus,
@@ -105,6 +106,12 @@ export const api = {
   downloadTvApkCache: () => invoke<string>("download_tv_apk_cache"),
   sendTvApk: (peerIp: string, peerName: string) =>
     invoke<string>("send_tv_apk", { peerIp, peerName }),
+  trustPeerCert: (peerId: string, fingerprint: string) =>
+    invoke<void>("trust_peer_cert", { peerId, fingerprint }),
+  removeTrustedPeerCert: (peerId: string) =>
+    invoke<void>("remove_trusted_peer_cert", { peerId }),
+  getSelfCertInfo: () => invoke<CertInfo>("get_self_cert_info"),
+  getBrowserUploadPin: () => invoke<string>("get_browser_upload_pin"),
   focusMainWindow: () => invoke<void>("focus_main_window"),
   closeNotifyPopup: () => invoke<void>("close_notify_popup"),
 };

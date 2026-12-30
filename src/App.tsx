@@ -115,9 +115,7 @@ function MainApp() {
   useLanGuardEvents({
     refreshAll,
     notify,
-    setSnap,
     setHealth,
-    setTransfers,
     setSmartAuthPrompt,
     setIsDragging,
     setDropPaths,

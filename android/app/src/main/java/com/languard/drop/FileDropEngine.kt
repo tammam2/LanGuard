@@ -8,7 +8,8 @@ import kotlinx.coroutines.flow.StateFlow
 class FileDropEngine(
     context: Context,
     scope: CoroutineScope,
-    settingsStore: SettingsStore
+    settingsStore: SettingsStore,
+    peerLookup: (ip: String) -> PeerDevice? = { null }
 ) {
     companion object {
         const val FILE_DROP_PORT = 45457
@@ -16,9 +17,9 @@ class FileDropEngine(
 
     private val storage = FileDropStorage(context, settingsStore)
     private val state = FileDropState(storage)
-    private val server = FileDropServer(scope, settingsStore, storage, state)
-    private val sender = FileDropSender(context, settingsStore, storage, state)
-    private val batchSender = FileDropBatchSender(context, settingsStore, storage, state)
+    private val server = FileDropServer(context, scope, settingsStore, storage, state)
+    private val sender = FileDropSender(context, settingsStore, storage, state, peerLookup)
+    private val batchSender = FileDropBatchSender(context, settingsStore, storage, state, peerLookup)
 
     val transfers: StateFlow<List<TransferItem>>
         get() = state.transfers
@@ -32,7 +33,8 @@ class FileDropEngine(
             state.sendControlCallback = value
         }
 
-    fun onPeerControl(transferId: String, action: String) = state.onPeerControl(transferId, action)
+    fun onPeerControl(senderIp: String, transferId: String, action: String) =
+        state.onPeerControl(senderIp, transferId, action)
 
     fun togglePause(transferId: String): Boolean = state.togglePause(transferId)
 

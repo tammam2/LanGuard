@@ -3,6 +3,8 @@ use anyhow::Result;
 #[cfg(windows)]
 mod filters;
 #[cfg(windows)]
+mod net_events;
+#[cfg(windows)]
 mod session;
 
 #[cfg(windows)]
@@ -22,9 +24,11 @@ pub struct WfpEngine {
     #[cfg(windows)]
     block_filter_ids: Vec<u64>,
     #[cfg(windows)]
-    allowed_app_filters: HashMap<String, u64>,
+    allowed_app_filters: HashMap<String, Vec<u64>>,
     #[cfg(windows)]
     unblocked_game_filters: HashMap<String, Vec<u64>>,
+    #[cfg(windows)]
+    net_event_sub: Option<net_events::NetEventSubscription>,
 }
 
 // SAFETY: Access to WfpEngine is serialized via tokio::sync::Mutex in AppState.
@@ -42,6 +46,8 @@ impl WfpEngine {
             allowed_app_filters: HashMap::new(),
             #[cfg(windows)]
             unblocked_game_filters: HashMap::new(),
+            #[cfg(windows)]
+            net_event_sub: None,
         }
     }
 
@@ -78,16 +84,50 @@ impl WfpEngine {
     pub fn disable_lan_only_block(&mut self) -> Result<()> {
         #[cfg(windows)]
         {
+            self.unsubscribe_drop_events();
             if !self.engine_handle.is_null() {
                 filters::delete_filters(self.engine_handle, self.block_filter_ids.drain(..));
                 filters::delete_filters(
                     self.engine_handle,
-                    self.allowed_app_filters.drain().map(|(_, id)| id),
+                    self.allowed_app_filters.drain().flat_map(|(_, ids)| ids),
                 );
             }
         }
         self.active_lan_block = false;
         Ok(())
+    }
+
+    /// Subscribe to real WFP classify-drop events (`FwpmNetEventSubscribe0`).
+    /// Returns `Ok(true)` when subscribed, `Ok(false)` on non-Windows, or `Err` on failure.
+    pub fn subscribe_drop_events(
+        &mut self,
+        tx: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Result<bool> {
+        #[cfg(windows)]
+        {
+            if self.net_event_sub.is_some() {
+                return Ok(true);
+            }
+            self.ensure_session()?;
+            let sub = net_events::NetEventSubscription::start(self.engine_handle, tx)?;
+            self.net_event_sub = Some(sub);
+            return Ok(true);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = tx;
+            Ok(false)
+        }
+    }
+
+    /// Unsubscribe from real WFP classify-drop events if currently active.
+    pub fn unsubscribe_drop_events(&mut self) {
+        #[cfg(windows)]
+        {
+            if let Some(mut sub) = self.net_event_sub.take() {
+                sub.stop();
+            }
+        }
     }
 
     /// Allow a single `.exe` to access the internet (for Smart Auth Peeks like steam.exe)
@@ -101,8 +141,8 @@ impl WfpEngine {
                 return Ok(());
             }
 
-            let id = filters::add_app_internet_allow(self.engine_handle, exe_path)?;
-            self.allowed_app_filters.insert(key, id);
+            let ids = filters::add_app_internet_allow(self.engine_handle, exe_path)?;
+            self.allowed_app_filters.insert(key, ids);
         }
         #[cfg(not(windows))]
         let _ = exe_path;
@@ -114,9 +154,9 @@ impl WfpEngine {
         #[cfg(windows)]
         {
             let key = exe_path.to_lowercase();
-            if let Some(id) = self.allowed_app_filters.remove(&key) {
+            if let Some(ids) = self.allowed_app_filters.remove(&key) {
                 if !self.engine_handle.is_null() {
-                    filters::delete_filters(self.engine_handle, std::iter::once(id));
+                    filters::delete_filters(self.engine_handle, ids);
                 }
             }
         }
@@ -149,6 +189,7 @@ impl WfpEngine {
     pub fn shutdown(&mut self) {
         #[cfg(windows)]
         {
+            self.unsubscribe_drop_events();
             if !self.engine_handle.is_null() {
                 session::close_session(self.engine_handle);
                 self.engine_handle = ptr::null_mut();

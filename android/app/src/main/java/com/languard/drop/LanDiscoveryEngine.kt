@@ -25,16 +25,20 @@ import java.util.concurrent.ConcurrentHashMap
 class LanDiscoveryEngine(
     private val context: Context,
     private val scope: CoroutineScope,
-    private val deviceNameProvider: () -> String
+    private val deviceNameProvider: () -> String,
+    private val tlsPortProvider: () -> Int? = { null },
+    private val certFingerprintProvider: () -> String? = { null }
 ) {
     companion object {
         const val DISCOVERY_PORT = 45454
         const val PING_PORT = 45455
+        private const val REBIND_RETRY_MS = 1_500L
+        private const val ECHO_COOLDOWN_MS = 5_000L
     }
 
     val peerId: String = UUID.randomUUID().toString()
 
-    var onTransferControl: ((transferId: String, action: String) -> Unit)? = null
+    var onTransferControl: ((senderIp: String, transferId: String, action: String) -> Unit)? = null
 
     private val _localIp = MutableStateFlow("Detecting...")
     val localIp: StateFlow<String> = _localIp.asStateFlow()
@@ -43,6 +47,7 @@ class LanDiscoveryEngine(
     val peers: StateFlow<List<PeerDevice>> = _peers.asStateFlow()
 
     private val peerMap = ConcurrentHashMap<String, PeerDevice>()
+    private val lastEchoedMs = ConcurrentHashMap<String, Long>()
     private val pendingPings = ConcurrentHashMap<Long, Long>() // seq -> sentMs
     private var seqCounter = 1L
 
@@ -97,53 +102,30 @@ class LanDiscoveryEngine(
 
         detectLanInterface()
 
-        // 1. Discovery Listener on UDP 45454
+        // 1. Resilient Discovery Listener on UDP 45454 with auto-rebind & unicast echo
         jobs += scope.launch(Dispatchers.IO) {
-            try {
-                val sock = DatagramSocket(null).apply {
-                    reuseAddress = true
-                    broadcast = true
-                    bind(InetSocketAddress(DISCOVERY_PORT))
-                }
-                discoverySocket = sock
-                val buf = ByteArray(4096)
-                while (isActive && !sock.isClosed) {
-                    val pkt = DatagramPacket(buf, buf.size)
-                    sock.receive(pkt)
-                    val text = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
-                    val senderIp = pkt.address.hostAddress ?: continue
-                    try {
-                        val obj = JSONObject(text)
-                        if (obj.optString("kind", "") == "xfer_ctrl") {
-                            val tid = obj.optString("transfer_id", "")
-                            val act = obj.optString("action", "")
-                            if (tid.isNotEmpty() && act.isNotEmpty()) {
-                                onTransferControl?.invoke(tid, act)
-                            }
-                            continue
-                        }
-                        val remoteId = obj.optString("peer_id", "")
-                        if (remoteId.isEmpty() || remoteId == peerId) continue
-                        val username = obj.optString("username", senderIp)
-                        val hostname = obj.optString("hostname", "LAN Device")
-                        val rawDeviceType = obj.optString("device_type", "")
-                        val deviceType = rawDeviceType.takeIf { it.isNotBlank() }
-                            ?: if (hostname.equals("Android", ignoreCase = true)) "phone" else "desktop"
-                        val existing = peerMap[remoteId]
-                        peerMap[remoteId] = PeerDevice(
-                            peerId = remoteId,
-                            username = username,
-                            hostname = hostname,
-                            ip = senderIp,
-                            pingMs = existing?.pingMs,
-                            lastSeenMs = System.currentTimeMillis(),
-                            deviceType = deviceType
-                        )
-                        publishPeers()
-                    } catch (_: Exception) {
+            while (isActive) {
+                var sock: DatagramSocket? = null
+                try {
+                    sock = DatagramSocket(null).apply {
+                        reuseAddress = true
+                        broadcast = true
+                        bind(InetSocketAddress(DISCOVERY_PORT))
                     }
+                    discoverySocket = sock
+                    val buf = ByteArray(4096)
+                    while (isActive && !sock.isClosed) {
+                        val pkt = DatagramPacket(buf, buf.size)
+                        sock.receive(pkt)
+                        handleDiscoveryPacket(pkt)
+                    }
+                } catch (_: Exception) {
+                    detectLanInterface()
+                } finally {
+                    try { sock?.close() } catch (_: Exception) {}
+                    if (discoverySocket === sock) discoverySocket = null
                 }
-            } catch (_: Exception) {
+                if (isActive) delay(REBIND_RETRY_MS)
             }
         }
 
@@ -156,49 +138,28 @@ class LanDiscoveryEngine(
             }
         }
 
-        // 3. Ping Listener & Responder on UDP 45455 (wire-compatible with LanGuard PC)
+        // 3. Resilient Ping Listener & Responder on UDP 45455 with auto-rebind
         jobs += scope.launch(Dispatchers.IO) {
-            try {
-                val sock = DatagramSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(PING_PORT))
-                }
-                pingSocket = sock
-                val buf = ByteArray(1024)
-                while (isActive && !sock.isClosed) {
-                    val pkt = DatagramPacket(buf, buf.size)
-                    sock.receive(pkt)
-                    val text = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
-                    try {
-                        val obj = JSONObject(text)
-                        val kind = obj.optString("kind", "")
-                        val remoteId = obj.optString("peer_id", "")
-                        val seq = obj.optLong("seq", 0L)
-                        val sentMs = obj.optLong("sent_ms", 0L)
-                        if (kind == "req" && remoteId != peerId) {
-                            val reply = JSONObject().apply {
-                                put("kind", "res")
-                                put("peer_id", peerId)
-                                put("seq", seq)
-                                put("sent_ms", sentMs)
-                            }.toString().toByteArray(Charsets.UTF_8)
-                            sock.send(DatagramPacket(reply, reply.size, pkt.address, pkt.port))
-                        } else if (kind == "res" && remoteId != peerId) {
-                            val start = pendingPings.remove(seq) ?: sentMs
-                            val rtt = (System.currentTimeMillis() - start).coerceAtLeast(1L)
-                            val existing = peerMap[remoteId]
-                            if (existing != null) {
-                                peerMap[remoteId] = existing.copy(
-                                    pingMs = rtt,
-                                    lastSeenMs = System.currentTimeMillis()
-                                )
-                                publishPeers()
-                            }
-                        }
-                    } catch (_: Exception) {
+            while (isActive) {
+                var sock: DatagramSocket? = null
+                try {
+                    sock = DatagramSocket(null).apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(PING_PORT))
                     }
+                    pingSocket = sock
+                    val buf = ByteArray(1024)
+                    while (isActive && !sock.isClosed) {
+                        val pkt = DatagramPacket(buf, buf.size)
+                        sock.receive(pkt)
+                        handlePingPacket(sock, pkt)
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    try { sock?.close() } catch (_: Exception) {}
+                    if (pingSocket === sock) pingSocket = null
                 }
-            } catch (_: Exception) {
+                if (isActive) delay(REBIND_RETRY_MS)
             }
         }
 
@@ -213,12 +174,8 @@ class LanDiscoveryEngine(
                         val seq = seqCounter++
                         val now = System.currentTimeMillis()
                         pendingPings[seq] = now
-                        val payload = JSONObject().apply {
-                            put("kind", "req")
-                            put("peer_id", peerId)
-                            put("seq", seq)
-                            put("sent_ms", now)
-                        }.toString().toByteArray(Charsets.UTF_8)
+                        val payload = JSONObject().put("kind", "req").put("peer_id", peerId)
+                            .put("seq", seq).put("sent_ms", now).toString().toByteArray(Charsets.UTF_8)
                         val addr = InetAddress.getByName(peer.ip)
                         sock.send(DatagramPacket(payload, payload.size, addr, PING_PORT))
                     } catch (_: Exception) {
@@ -228,15 +185,85 @@ class LanDiscoveryEngine(
         }
     }
 
+    private fun handleDiscoveryPacket(pkt: DatagramPacket) {
+        val text = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+        val senderIp = pkt.address.hostAddress ?: return
+        try {
+            val obj = JSONObject(text)
+            if (obj.optString("kind", "") == "xfer_ctrl") {
+                val tid = obj.optString("transfer_id", "")
+                val act = obj.optString("action", "")
+                if (tid.isNotEmpty() && act.isNotEmpty()) {
+                    onTransferControl?.invoke(senderIp, tid, act)
+                }
+                return
+            }
+            val remoteId = obj.optString("peer_id", "")
+            if (remoteId.isEmpty() || remoteId == peerId) return
+            val username = obj.optString("username", senderIp)
+            val hostname = obj.optString("hostname", "LAN Device")
+            val rawDeviceType = obj.optString("device_type", "")
+            val deviceType = rawDeviceType.takeIf { it.isNotBlank() }
+                ?: if (hostname.equals("Android", ignoreCase = true)) "phone" else "desktop"
+            val tlsPort = if (obj.has("tls_port") && !obj.isNull("tls_port")) {
+                obj.optInt("tls_port", 0).takeIf { it in 1..65535 }
+            } else null
+            val certFp = obj.optString("cert_fingerprint", "").lowercase().takeIf { it.length == 64 }
+
+            val now = System.currentTimeMillis()
+            val existing = peerMap[remoteId]
+            peerMap[remoteId] = PeerDevice(
+                peerId = remoteId,
+                username = username,
+                hostname = hostname,
+                ip = senderIp,
+                pingMs = existing?.pingMs,
+                lastSeenMs = now,
+                deviceType = deviceType,
+                tlsPort = tlsPort,
+                certFingerprint = certFp
+            )
+            publishPeers()
+
+            val lastEcho = lastEchoedMs[remoteId] ?: 0L
+            if (existing == null || now - lastEcho >= ECHO_COOLDOWN_MS) {
+                lastEchoedMs[remoteId] = now
+                sendUnicastBeacon(pkt.address)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun handlePingPacket(sock: DatagramSocket, pkt: DatagramPacket) {
+        val text = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+        try {
+            val obj = JSONObject(text)
+            val kind = obj.optString("kind", "")
+            val remoteId = obj.optString("peer_id", "")
+            val seq = obj.optLong("seq", 0L)
+            val sentMs = obj.optLong("sent_ms", 0L)
+            if (kind == "req" && remoteId != peerId) {
+                val reply = JSONObject().put("kind", "res").put("peer_id", peerId)
+                    .put("seq", seq).put("sent_ms", sentMs).toString().toByteArray(Charsets.UTF_8)
+                sock.send(DatagramPacket(reply, reply.size, pkt.address, pkt.port))
+            } else if (kind == "res" && remoteId != peerId) {
+                val start = pendingPings.remove(seq) ?: sentMs
+                val rtt = (System.currentTimeMillis() - start).coerceAtLeast(1L)
+                peerMap[remoteId]?.let { existing ->
+                    peerMap[remoteId] = existing.copy(pingMs = rtt, lastSeenMs = System.currentTimeMillis())
+                    publishPeers()
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     fun sendTransferControl(peerIp: String, transferId: String, action: String) {
         if (peerIp.isBlank()) return
         scope.launch(Dispatchers.IO) {
             try {
-                val payload = JSONObject().apply {
-                    put("kind", "xfer_ctrl")
-                    put("transfer_id", transferId)
-                    put("action", action)
-                }.toString().toByteArray(Charsets.UTF_8)
+                val payload = JSONObject().put("kind", "xfer_ctrl").put("transfer_id", transferId)
+                    .put("action", action).toString().toByteArray(Charsets.UTF_8)
                 val addr = InetAddress.getByName(peerIp.trim())
                 DatagramSocket().use { sock ->
                     sock.send(DatagramPacket(payload, payload.size, addr, DISCOVERY_PORT))
@@ -258,19 +285,36 @@ class LanDiscoveryEngine(
         }
     }
 
-    private fun sendBeaconOnce() {
-        val info = detectLanInterface()
-        val payload = JSONObject().apply {
+    private fun buildBeaconPayload(localIpStr: String): ByteArray {
+        val tlsPort = tlsPortProvider()
+        val certFp = certFingerprintProvider()
+        return JSONObject().apply {
             put("peer_id", peerId)
             put("username", deviceNameProvider())
             put("hostname", "Android")
             put("device_type", BuildConfig.DEVICE_TYPE)
-            put("local_ip", info.ip)
+            put("local_ip", localIpStr)
             put("data_blocked", false)
             put("active_games", JSONArray())
             put("version", APP_VERSION)
+            if (tlsPort != null) put("tls_port", tlsPort)
+            if (!certFp.isNullOrBlank()) put("cert_fingerprint", certFp)
         }.toString().toByteArray(Charsets.UTF_8)
+    }
 
+    private fun sendUnicastBeacon(target: InetAddress) {
+        try {
+            val payload = buildBeaconPayload(_localIp.value)
+            DatagramSocket().use { sock ->
+                sock.send(DatagramPacket(payload, payload.size, target, DISCOVERY_PORT))
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun sendBeaconOnce() {
+        val info = detectLanInterface()
+        val payload = buildBeaconPayload(info.ip)
         try {
             DatagramSocket().use { sock ->
                 sock.broadcast = true
@@ -289,7 +333,9 @@ class LanDiscoveryEngine(
         var changed = false
         val iter = peerMap.entries.iterator()
         while (iter.hasNext()) {
-            if (now - iter.next().value.lastSeenMs > 12_000L) {
+            val entry = iter.next()
+            if (now - entry.value.lastSeenMs > 12_000L) {
+                lastEchoedMs.remove(entry.key)
                 iter.remove()
                 changed = true
             }

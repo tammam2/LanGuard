@@ -1,4 +1,13 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+fn default_compression_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -27,6 +36,22 @@ pub struct AppSettings {
     pub receive_policy: String,   // "always_ask" | "auto_trusted" | "auto_all"
     pub duplicate_policy: String, // "auto_rename" | "overwrite"
     pub auto_sort_subfolders: bool,
+    #[serde(default)]
+    pub max_transfer_mbps: Option<u32>,
+    #[serde(default = "default_compression_mode")]
+    pub compression_mode: String,
+    #[serde(default = "default_true")]
+    pub allow_legacy_plaintext: bool,
+    #[serde(default)]
+    pub allow_browser_uploads: bool,
+    #[serde(default)]
+    pub trusted_peer_certs: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CertInfo {
+    pub fingerprint: String,
+    pub pairing_code: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +76,10 @@ pub struct PeerInfo {
     pub last_seen_unix: i64,
     #[serde(default)]
     pub device_type: String,
+    #[serde(default)]
+    pub tls_port: Option<u16>,
+    #[serde(default)]
+    pub cert_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,6 +248,7 @@ pub struct AppSnapshot {
     pub settings: AppSettings,
     pub effective_drops_folder: String,
     pub update: UpdateState,
+    pub browser_upload_pin: Option<String>,
 }
 
 #[derive(Debug, Clone)]

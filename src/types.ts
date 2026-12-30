@@ -14,6 +14,16 @@ export interface AppSettings {
   receive_policy: "always_ask" | "auto_trusted" | "auto_all" | string;
   duplicate_policy: "auto_rename" | "overwrite" | string;
   auto_sort_subfolders: boolean;
+  max_transfer_mbps?: number | null;
+  compression_mode?: string;
+  allow_legacy_plaintext?: boolean;
+  allow_browser_uploads?: boolean;
+  trusted_peer_certs?: Record<string, string>;
+}
+
+export interface CertInfo {
+  fingerprint: string;
+  pairing_code: string;
 }
 
 export interface ActiveGameServer {
@@ -33,6 +43,8 @@ export interface PeerInfo {
   packet_loss_pct: number;
   data_blocked: boolean;
   device_type?: string;
+  tls_port?: number | null;
+  cert_fingerprint?: string | null;
   active_games: ActiveGameServer[];
   last_seen_unix: number;
 }
@@ -184,5 +196,6 @@ export interface AppSnapshot {
   pending_incoming: PendingIncomingTransfer[];
   settings: AppSettings;
   effective_drops_folder: string;
+  browser_upload_pin?: string | null;
   update?: UpdateState;
 }

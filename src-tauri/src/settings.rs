@@ -39,6 +39,11 @@ pub fn load_settings() -> AppSettings {
         receive_policy: "always_ask".to_string(),
         duplicate_policy: "auto_rename".to_string(),
         auto_sort_subfolders: true,
+        max_transfer_mbps: None,
+        compression_mode: "auto".to_string(),
+        allow_legacy_plaintext: true,
+        allow_browser_uploads: false,
+        trusted_peer_certs: std::collections::HashMap::new(),
     }
 }
 

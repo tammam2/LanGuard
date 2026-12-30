@@ -20,8 +20,8 @@ android {
             dimension = "device"
             applicationId = "com.languard.drop"
             minSdk = 26
-            versionCode = 203
-            versionName = "2.0.3"
+            versionCode = 211
+            versionName = "2.1.1"
             buildConfigField("boolean", "IS_TV", "false")
             buildConfigField("String", "DEVICE_TYPE", "\"phone\"")
             buildConfigField("String", "APK_ASSET_PREFIX", "\"LanGuard-Android-v\"")
@@ -31,8 +31,8 @@ android {
             dimension = "device"
             applicationId = "com.languard.drop.tv"
             minSdk = 21
-            versionCode = 203
-            versionName = "2.0.3"
+            versionCode = 211
+            versionName = "2.1.1"
             buildConfigField("boolean", "IS_TV", "true")
             buildConfigField("String", "DEVICE_TYPE", "\"tv\"")
             buildConfigField("String", "APK_ASSET_PREFIX", "\"LanGuard-TV-v\"")
@@ -42,10 +42,23 @@ android {
 
     signingConfigs {
         create("release") {
-            storeFile = file("languard-release.jks")
-            storePassword = "languard2026"
-            keyAlias = "languard"
-            keyPassword = "languard2026"
+            val keystorePath = System.getenv("KEYSTORE_PATH")
+                ?: (findProperty("KEYSTORE_PATH") as? String)
+                ?: "languard-release.jks"
+            val storePwd = System.getenv("KEYSTORE_PASSWORD")
+                ?: (findProperty("KEYSTORE_PASSWORD") as? String)
+            val alias = System.getenv("KEY_ALIAS")
+                ?: (findProperty("KEY_ALIAS") as? String)
+            val keyPwd = System.getenv("KEY_PASSWORD")
+                ?: (findProperty("KEY_PASSWORD") as? String)
+
+            val keystoreFile = file(keystorePath)
+            if (keystoreFile.exists() && !storePwd.isNullOrBlank() && !alias.isNullOrBlank() && !keyPwd.isNullOrBlank()) {
+                storeFile = keystoreFile
+                storePassword = storePwd
+                keyAlias = alias
+                keyPassword = keyPwd
+            }
             enableV1Signing = true
             enableV2Signing = true
         }
@@ -53,9 +66,17 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            // Persistent release keystore so future APKs update smoothly in-place without uninstalling
-            signingConfig = signingConfigs.getByName("release")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            val releaseConfig = signingConfigs.getByName("release")
+            if (releaseConfig.storeFile?.exists() == true &&
+                !releaseConfig.storePassword.isNullOrBlank() &&
+                !releaseConfig.keyAlias.isNullOrBlank() &&
+                !releaseConfig.keyPassword.isNullOrBlank()
+            ) {
+                // Persistent release keystore so future APKs update smoothly in-place without uninstalling
+                signingConfig = releaseConfig
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -92,4 +113,7 @@ dependencies {
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.google.zxing:core:3.5.3")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

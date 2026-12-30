@@ -75,9 +75,34 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Run Android Phone Unit Tests
+        working-directory: android
+        run: gradle testPhoneDebugUnitTest --no-daemon
+
+      - name: Decode Android Release Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::Missing KEYSTORE_BASE64 secret"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "${{ runner.temp }}/languard-release.jks"
+          test -s "${{ runner.temp }}/languard-release.jks"
+
       - name: Build Android Phone Release APK
         working-directory: android
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/languard-release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle assemblePhoneRelease --no-daemon
+
+      - name: Clean Up Decoded Keystore
+        if: always()
+        run: rm -f "${{ runner.temp }}/languard-release.jks"
 
       - name: Prepare Phone APK Asset
         run: |
@@ -124,9 +149,30 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Decode Android Release Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::Missing KEYSTORE_BASE64 secret"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "${{ runner.temp }}/languard-release.jks"
+          test -s "${{ runner.temp }}/languard-release.jks"
+
       - name: Build Android TV Release APK
         working-directory: android
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/languard-release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle assembleTvRelease --no-daemon
+
+      - name: Clean Up Decoded Keystore
+        if: always()
+        run: rm -f "${{ runner.temp }}/languard-release.jks"
 
       - name: Prepare TV APK Asset
         run: |
@@ -177,6 +223,12 @@ jobs:
 
       - name: Install Frontend Dependencies
         run: npm install
+
+      - name: Build Frontend (needed for Tauri Rust tests)
+        run: npm run build
+
+      - name: Run Rust Unit Tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Build LanGuard Production Binary (Embeds dist/ + 100% Rust)
         run: npx tauri build --no-bundle
@@ -232,6 +284,7 @@ jobs:
       - name: Carry forward unchanged platform assets to Latest release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: v${{ needs.detect-changes.outputs.version }}
           WIN_BUILT: ${{ needs.detect-changes.outputs.windows }}
           AND_BUILT: ${{ needs.detect-changes.outputs.android }}
@@ -292,3 +345,34 @@ jobs:
               echo "No prior Windows release found to carry forward."
             fi
           fi
+
+  publish-checksums:
+    runs-on: ubuntu-latest
+    needs: [ detect-changes, build-windows, build-android, build-tv, carry-forward-assets ]
+    if: >-
+      always()
+      && (needs.detect-changes.outputs.windows == 'true' || needs.detect-changes.outputs.android == 'true' || needs.detect-changes.outputs.tv == 'true')
+      && (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped')
+      && (needs.build-android.result == 'success' || needs.build-android.result == 'skipped')
+      && (needs.build-tv.result == 'success' || needs.build-tv.result == 'skipped')
+      && (needs.carry-forward-assets.result == 'success' || needs.carry-forward-assets.result == 'skipped')
+    steps:
+      - name: Generate and upload SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.detect-changes.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p checksums
+          cd checksums
+          gh release download "$TAG" -p "*.exe" -p "*.apk" -D .
+          ASSETS=(*.exe *.apk)
+          if [ ${#ASSETS[@]} -eq 0 ]; then
+            echo "::error::No .exe or .apk assets found in release $TAG"
+            exit 1
+          fi
+          sha256sum "${ASSETS[@]}" | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --clobber

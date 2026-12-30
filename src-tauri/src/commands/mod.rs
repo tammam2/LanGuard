@@ -6,8 +6,8 @@ use crate::file_drop;
 use crate::lan_discovery;
 use crate::lan_fixer;
 use crate::models::{
-    AppSettings, AppSnapshot, FileTransferProgress, GameProfile, HotspotStatus, LanHealthReport,
-    SelfShareStatus, UpdateInfo,
+    AppSettings, AppSnapshot, CertInfo, FileTransferProgress, GameProfile, HotspotStatus,
+    LanHealthReport, SelfShareStatus, UpdateInfo,
 };
 use crate::state::AppState;
 use crate::updater;
@@ -30,10 +30,7 @@ pub async fn refresh_peers(state: State<'_, AppState>) -> Result<AppSnapshot, St
 }
 
 #[tauri::command]
-pub async fn select_adapter(
-    state: State<'_, AppState>,
-    interface_index: u32,
-) -> Result<AppSnapshot, String> {
+pub async fn select_adapter(state: State<'_, AppState>, interface_index: u32) -> Result<AppSnapshot, String> {
     actions::select_adapter(&state, interface_index).await.map_err(err_str)?;
     Ok(state.snapshot().await)
 }
@@ -44,10 +41,7 @@ pub async fn set_username(state: State<'_, AppState>, username: String) -> Resul
 }
 
 #[tauri::command]
-pub async fn update_settings(
-    state: State<'_, AppState>,
-    settings: AppSettings,
-) -> Result<AppSnapshot, String> {
+pub async fn update_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<AppSnapshot, String> {
     actions::update_settings(&state, settings).await.map_err(err_str)?;
     Ok(state.snapshot().await)
 }
@@ -59,10 +53,7 @@ pub async fn reset_receive_folder(state: State<'_, AppState>) -> Result<AppSnaps
 }
 
 #[tauri::command]
-pub async fn set_local_data_block(
-    state: State<'_, AppState>,
-    enabled: bool,
-) -> Result<AppSnapshot, String> {
+pub async fn set_local_data_block(state: State<'_, AppState>, enabled: bool) -> Result<AppSnapshot, String> {
     actions::set_local_data_block(&state, enabled).await.map_err(err_str)?;
     Ok(state.snapshot().await)
 }
@@ -83,10 +74,7 @@ pub async fn emergency_restore_internet(state: State<'_, AppState>) -> Result<Ap
 }
 
 #[tauri::command]
-pub async fn unblock_game_exe(
-    state: State<'_, AppState>,
-    exe_path: String,
-) -> Result<AppSnapshot, String> {
+pub async fn unblock_game_exe(state: State<'_, AppState>, exe_path: String) -> Result<AppSnapshot, String> {
     actions::unblock_game_exe(&state, exe_path).await.map_err(err_str)?;
     Ok(state.snapshot().await)
 }
@@ -98,15 +86,11 @@ pub async fn run_health_check(state: State<'_, AppState>) -> Result<LanHealthRep
 
 #[tauri::command]
 pub async fn fix_lan_issues(state: State<'_, AppState>) -> Result<String, String> {
-    let rep = lan_fixer::fix_all_lan_issues(&state).await.map_err(err_str)?;
-    Ok(rep.summary)
+    Ok(lan_fixer::fix_all_lan_issues(&state).await.map_err(err_str)?.summary)
 }
 
 #[tauri::command]
-pub async fn toggle_broadcast_relay(
-    state: State<'_, AppState>,
-    enabled: bool,
-) -> Result<AppSnapshot, String> {
+pub async fn toggle_broadcast_relay(state: State<'_, AppState>, enabled: bool) -> Result<AppSnapshot, String> {
     actions::toggle_broadcast_relay(&state, enabled).await;
     Ok(state.snapshot().await)
 }
@@ -201,10 +185,7 @@ pub async fn cancel_transfer(state: State<'_, AppState>, transfer_id: String) ->
 }
 
 #[tauri::command]
-pub async fn toggle_pause_transfer(
-    state: State<'_, AppState>,
-    transfer_id: String,
-) -> Result<bool, String> {
+pub async fn toggle_pause_transfer(state: State<'_, AppState>, transfer_id: String) -> Result<bool, String> {
     Ok(actions::toggle_pause_transfer(&state, transfer_id).await)
 }
 
@@ -214,9 +195,7 @@ pub async fn retry_transfer(state: State<'_, AppState>, transfer_id: String) -> 
 }
 
 #[tauri::command]
-pub async fn clear_transfer_history(
-    state: State<'_, AppState>,
-) -> Result<Vec<FileTransferProgress>, String> {
+pub async fn clear_transfer_history(state: State<'_, AppState>) -> Result<Vec<FileTransferProgress>, String> {
     actions::clear_transfer_history(&state).await;
     Ok(state.inner.read().await.transfers.clone())
 }
@@ -262,22 +241,11 @@ pub async fn save_game_profile(
     needs_auth_peek: bool,
     auth_launcher: Option<String>,
 ) -> Result<Vec<GameProfile>, String> {
-    Ok(state_ops::save_game_profile(
-        &state,
-        name,
-        exe_path,
-        lan_ports,
-        needs_auth_peek,
-        auth_launcher,
-    )
-    .await)
+    Ok(state_ops::save_game_profile(&state, name, exe_path, lan_ports, needs_auth_peek, auth_launcher).await)
 }
 
 #[tauri::command]
-pub async fn delete_game_profile(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<Vec<GameProfile>, String> {
+pub async fn delete_game_profile(state: State<'_, AppState>, id: String) -> Result<Vec<GameProfile>, String> {
     actions::delete_game_profile(&state, &id).await;
     Ok(state.inner.read().await.profiles.clone())
 }
@@ -294,13 +262,8 @@ pub async fn relaunch_as_admin() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn check_for_updates(
-    state: State<'_, AppState>,
-    silent: Option<bool>,
-) -> Result<Option<UpdateInfo>, String> {
-    updater::check_for_updates(&state, silent.unwrap_or(false))
-        .await
-        .map_err(err_str)
+pub async fn check_for_updates(state: State<'_, AppState>, silent: Option<bool>) -> Result<Option<UpdateInfo>, String> {
+    updater::check_for_updates(&state, silent.unwrap_or(false)).await.map_err(err_str)
 }
 
 #[tauri::command]
@@ -315,25 +278,36 @@ pub async fn download_tv_apk_cache() -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn send_tv_apk(
-    state: State<'_, AppState>,
-    peer_ip: String,
-    peer_name: String,
-) -> Result<String, String> {
+pub async fn send_tv_apk(state: State<'_, AppState>, peer_ip: String, peer_name: String) -> Result<String, String> {
     let path = match updater::cached_tv_apk_path() {
         Some(p) => p,
         None => updater::download_tv_apk_to_cache().await.map_err(err_str)?,
     };
     let path_str = path.to_string_lossy().to_string();
-    file_drop::send_paths_to_peer(
-        state.inner().clone(),
-        peer_ip,
-        peer_name,
-        vec![path_str.clone()],
-    )
-    .await
-    .map_err(err_str)?;
+    file_drop::send_paths_to_peer(state.inner().clone(), peer_ip, peer_name, vec![path_str.clone()])
+        .await
+        .map_err(err_str)?;
     Ok(path_str)
+}
+
+#[tauri::command]
+pub async fn trust_peer_cert(state: State<'_, AppState>, peer_id: String, fingerprint: String) -> Result<(), String> {
+    state_ops::trust_peer_cert(&state, peer_id, fingerprint).await
+}
+
+#[tauri::command]
+pub async fn remove_trusted_peer_cert(state: State<'_, AppState>, peer_id: String) -> Result<(), String> {
+    state_ops::remove_trusted_peer_cert(&state, peer_id).await
+}
+
+#[tauri::command]
+pub async fn get_self_cert_info(state: State<'_, AppState>) -> Result<CertInfo, String> {
+    state_ops::get_self_cert_info(&state)
+}
+
+#[tauri::command]
+pub async fn get_browser_upload_pin(state: State<'_, AppState>) -> Result<String, String> {
+    Ok(state_ops::get_browser_upload_pin(&state).await)
 }
 
 #[tauri::command]

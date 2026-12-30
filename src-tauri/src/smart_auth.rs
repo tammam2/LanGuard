@@ -1,9 +1,11 @@
-use crate::models::{BlockedAppEvent, UiEvent};
+use crate::models::{BlockedAppEvent, InternetPolicy, UiEvent};
 use crate::state::AppState;
 use chrono::Utc;
+use std::collections::hash_map::Entry;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use sysinfo::{Networks, System};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 const KNOWN_LAUNCHERS: &[(&str, &str)] = &[
@@ -49,15 +51,99 @@ fn is_virtual_iface_name(name: &str) -> bool {
         || l.contains("isatap")
 }
 
+fn is_launcher_allowed(
+    policy: &InternetPolicy,
+    unblocked_exes: &[String],
+    path_str: &str,
+    name: &str,
+    now: i64,
+) -> bool {
+    if matches!(policy, InternetPolicy::TimedPeek { until_unix } if *until_unix > now) {
+        return true;
+    }
+    if unblocked_exes
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(path_str) || p.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+    if let InternetPolicy::AppWhitelist { apps, until_unix } = policy {
+        if until_unix.map(|u| u > now).unwrap_or(true)
+            && apps
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(path_str) || a.eq_ignore_ascii_case(name))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn exe_name_from_path(path: &str) -> String {
+    path.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .to_string()
+}
+
+async fn record_blocked_hit(
+    state: &AppState,
+    prompted_launchers: &mut HashSet<String>,
+    name: String,
+    path_str: String,
+    label: Option<String>,
+    now: i64,
+) {
+    let key = path_str.to_lowercase();
+    let is_known_launcher = label.is_some();
+    let mut emit_prompt = false;
+    let event_snapshot = {
+        let mut s = state.inner.write().await;
+        if is_launcher_allowed(&s.policy, &s.unblocked_exes, &path_str, &name, now) {
+            return;
+        }
+        let snapshot = match s.blocked_apps.entry(key.clone()) {
+            Entry::Occupied(mut occ) => {
+                let entry = occ.get_mut();
+                entry.blocked_count += 1;
+                entry.last_seen_unix = now;
+                entry.clone()
+            }
+            Entry::Vacant(vac) => vac
+                .insert(BlockedAppEvent {
+                    id: Uuid::new_v4().to_string(),
+                    app_name: name,
+                    app_path: path_str,
+                    is_known_launcher,
+                    launcher_label: label,
+                    blocked_count: 1,
+                    last_seen_unix: now,
+                })
+                .clone(),
+        };
+        s.traffic.total_blocked_attempts += 1;
+        if is_known_launcher && prompted_launchers.insert(key) {
+            emit_prompt = true;
+        }
+        snapshot
+    };
+    if emit_prompt {
+        state.emit_ui(UiEvent::SmartAuthDetected(event_snapshot));
+    }
+    state.emit_ui(UiEvent::StateChanged);
+}
+
 /// Pure-Rust background monitor:
-/// 1. Tracks REAL Download (RX) & Upload (TX) bytes/sec on the selected physical adapter
-///    (excluding virtual/VPN/loopback adapters) + active LanGuard Drop throughput.
-/// 2. Detects running game launchers that may need a Smart Auth Peek while Data Blocker is active.
+/// 1. Tracks real RX/TX bytes/sec on the selected physical adapter + LanGuard Drop throughput.
+/// 2. Subscribes to real WFP classify-drop events (`FwpmNetEventSubscribe0`) while Data Blocker
+///    is active, falling back gracefully to `spawn_blocking` launcher polling if unavailable.
 pub fn spawn_smart_auth_and_traffic_monitor(state: AppState) {
     tokio::spawn(async move {
         let mut networks = Networks::new_with_refreshed_list();
-        let mut sys = System::new_all();
+        let mut sys_slot: Option<System> = None;
         let mut prompted_launchers: HashSet<String> = HashSet::new();
+        let mut drop_rx: Option<mpsc::UnboundedReceiver<String>> = None;
+        let mut net_events_failed = false;
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         let mut last_tick = Instant::now();
         let mut tick_count: u64 = 0;
@@ -74,7 +160,6 @@ pub fn spawn_smart_auth_and_traffic_monitor(state: AppState) {
                 networks.refresh_list();
             }
 
-            // Pick the selected physical adapter name from AppState
             let (selected_name, blocking, active_drop_bps) = {
                 let s = state.inner.read().await;
                 let sel = s
@@ -85,18 +170,13 @@ pub fn spawn_smart_auth_and_traffic_monitor(state: AppState) {
                 let drop_bps: u64 = s
                     .transfers
                     .iter()
-                    .filter(|t| {
-                        !t.paused && (t.status == "sending" || t.status == "receiving")
-                    })
+                    .filter(|t| !t.paused && (t.status == "sending" || t.status == "receiving"))
                     .map(|t| t.speed_bps)
                     .sum();
                 (sel, s.data_blocker_active, drop_bps)
             };
 
-            let mut rx_delta: u64 = 0;
-            let mut tx_delta: u64 = 0;
-            let mut matched_iface: Option<String> = None;
-
+            let (mut rx_delta, mut tx_delta, mut matched_iface) = (0u64, 0u64, None);
             if let Some(ref target) = selected_name {
                 let target_lower = target.to_lowercase();
                 for (iface, data) in &networks {
@@ -108,8 +188,6 @@ pub fn spawn_smart_auth_and_traffic_monitor(state: AppState) {
                     }
                 }
             }
-
-            // Fallback: sum only real physical non-virtual adapters
             if matched_iface.is_none() {
                 for (iface, data) in &networks {
                     if !is_virtual_iface_name(iface) {
@@ -156,55 +234,73 @@ pub fn spawn_smart_auth_and_traffic_monitor(state: AppState) {
                 state.emit_ui(UiEvent::StateChanged);
             }
 
-            // Check launchers every 2 seconds when Data Blocker is active
             if !blocking {
+                if drop_rx.take().is_some() {
+                    state.wfp.lock().await.unsubscribe_drop_events();
+                }
+                net_events_failed = false;
                 prompted_launchers.clear();
                 continue;
             }
-            if tick_count % 2 != 0 {
+
+            if drop_rx.is_none() && !net_events_failed {
+                let (tx, rx) = mpsc::unbounded_channel();
+                match state.wfp.lock().await.subscribe_drop_events(tx) {
+                    Ok(true) => drop_rx = Some(rx),
+                    _ => net_events_failed = true,
+                }
+            }
+
+            let now = Utc::now().timestamp();
+            if let Some(ref mut rx) = drop_rx {
+                let mut seen_this_tick: HashSet<String> = HashSet::new();
+                while let Ok(exe_path) = rx.try_recv() {
+                    if !seen_this_tick.insert(exe_path.to_lowercase()) {
+                        continue;
+                    }
+                    let name = exe_name_from_path(&exe_path);
+                    let label = identify_known_launcher(&name).map(|s| s.to_string());
+                    record_blocked_hit(&state, &mut prompted_launchers, name, exe_path, label, now)
+                        .await;
+                }
                 continue;
             }
 
-            sys.refresh_processes(sysinfo::ProcessesToUpdate::All);
-            let now = Utc::now().timestamp();
-            for proc in sys.processes().values() {
-                let name = proc.name().to_string_lossy().to_string();
-                if let Some(label) = identify_known_launcher(&name) {
-                    let path_str = proc
-                        .exe()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_else(|| name.clone());
-                    let key = path_str.to_lowercase();
-
-                    let mut emit_prompt = false;
-                    let event_snapshot = {
-                        let mut s = state.inner.write().await;
-                        let snapshot = {
-                            let entry = s.blocked_apps.entry(key.clone()).or_insert_with(|| BlockedAppEvent {
-                                id: Uuid::new_v4().to_string(),
-                                app_name: name.clone(),
-                                app_path: path_str.clone(),
-                                is_known_launcher: true,
-                                launcher_label: Some(label.to_string()),
-                                blocked_count: 1,
-                                last_seen_unix: now,
-                            });
-                            entry.blocked_count += 1;
-                            entry.last_seen_unix = now;
-                            entry.clone()
-                        };
-                        s.traffic.total_blocked_attempts += 1;
-                        if !prompted_launchers.contains(&key) {
-                            prompted_launchers.insert(key);
-                            emit_prompt = true;
-                        }
-                        snapshot
-                    };
-
-                    if emit_prompt {
-                        state.emit_ui(UiEvent::SmartAuthDetected(event_snapshot));
+            // Graceful fallback when FwpmNetEventSubscribe0 is unavailable
+            if tick_count % 2 != 0 {
+                continue;
+            }
+            let sys_opt = sys_slot.take();
+            let scan_res = tokio::task::spawn_blocking(move || {
+                let mut sys = sys_opt.unwrap_or_else(System::new);
+                sys.refresh_processes(sysinfo::ProcessesToUpdate::All);
+                let mut hits: Vec<(String, String, &'static str)> = Vec::new();
+                for proc in sys.processes().values() {
+                    let name = proc.name().to_string_lossy().to_string();
+                    if let Some(label) = identify_known_launcher(&name) {
+                        let path_str = proc
+                            .exe()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_else(|| name.clone());
+                        hits.push((name, path_str, label));
                     }
-                    state.emit_ui(UiEvent::StateChanged);
+                }
+                (sys, hits)
+            })
+            .await;
+
+            if let Ok((sys, hits)) = scan_res {
+                sys_slot = Some(sys);
+                for (name, path_str, label) in hits {
+                    record_blocked_hit(
+                        &state,
+                        &mut prompted_launchers,
+                        name,
+                        path_str,
+                        Some(label.to_string()),
+                        now,
+                    )
+                    .await;
                 }
             }
         }

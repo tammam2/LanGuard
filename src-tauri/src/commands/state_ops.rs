@@ -1,6 +1,6 @@
 use super::desktop::destroy_notify_popup;
 use crate::actions;
-use crate::models::{AppSettings, AppSnapshot, GameProfile, UiEvent};
+use crate::models::{AppSettings, AppSnapshot, CertInfo, GameProfile, UiEvent};
 use crate::profiles;
 use crate::state::AppState;
 use tauri::AppHandle;
@@ -87,4 +87,46 @@ pub(super) async fn save_game_profile(
     drop(s);
     state.emit_ui(UiEvent::StateChanged);
     out
+}
+
+pub(super) async fn trust_peer_cert(
+    state: &AppState,
+    peer_id: String,
+    fingerprint: String,
+) -> Result<(), String> {
+    let pid = peer_id.trim().to_string();
+    let fp = fingerprint.trim().to_lowercase();
+    if pid.is_empty() || fp.is_empty() {
+        return Err("Peer ID and fingerprint are required.".to_string());
+    }
+    patch_settings(state, move |s| {
+        s.trusted_peer_certs.insert(pid, fp);
+    })
+    .await
+}
+
+pub(super) async fn remove_trusted_peer_cert(
+    state: &AppState,
+    peer_id: String,
+) -> Result<(), String> {
+    let pid = peer_id.trim().to_string();
+    patch_settings(state, move |s| {
+        s.trusted_peer_certs.remove(&pid);
+    })
+    .await
+}
+
+pub(super) fn get_self_cert_info(state: &AppState) -> Result<CertInfo, String> {
+    let id = state
+        .tls_identity
+        .as_ref()
+        .ok_or_else(|| "LAN TLS identity is not available.".to_string())?;
+    Ok(CertInfo {
+        fingerprint: id.fingerprint.clone(),
+        pairing_code: id.pairing_code.clone(),
+    })
+}
+
+pub(super) async fn get_browser_upload_pin(state: &AppState) -> String {
+    state.browser_upload_pin.read().await.clone()
 }

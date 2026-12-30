@@ -57,6 +57,9 @@ internal fun TvSettingsTab(
     onDuplicatePolicyChange: (String) -> Unit,
     onAutoSortChange: (Boolean) -> Unit,
     onKeepScreenAwakeChange: (Boolean) -> Unit,
+    onSpeedCapChange: (Int?) -> Unit,
+    onCompressionModeChange: (String) -> Unit,
+    onLegacyPlaintextChange: (Boolean) -> Unit,
     onExitClick: () -> Unit
 ) {
     val context = LocalContext.current
@@ -194,6 +197,15 @@ internal fun TvSettingsTab(
         }
 
         item {
+            TvSettingsSecurityCard(
+                settings = settings,
+                onSpeedCapChange = onSpeedCapChange,
+                onCompressionModeChange = onCompressionModeChange,
+                onLegacyPlaintextChange = onLegacyPlaintextChange
+            )
+        }
+
+        item {
             TvSectionCard("Behavior & Power") {
                 TvToggleCard("Auto-Sort into Subfolders", "Organize single files into Images/, Videos/, APKs/, Files/.", settings.autoSortSubfolders) {
                     onAutoSortChange(!settings.autoSortSubfolders)
@@ -234,7 +246,7 @@ private fun TvChoiceCard(
 }
 
 @Composable
-private fun TvToggleCard(
+internal fun TvToggleCard(
     title: String,
     subtitle: String,
     checked: Boolean,

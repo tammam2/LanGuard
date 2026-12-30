@@ -89,9 +89,9 @@ Section "Install"
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoRepair" 1
 
-  ; In silent (/S) auto-update mode, relaunch the updated LanGuard automatically
+  ; In silent (/S) auto-update mode, relaunch non-elevated via explorer.exe so UIPI never blocks drag-and-drop
   IfSilent 0 +2
-    Exec '"$INSTDIR\LanGuard.exe"'
+    Exec 'explorer.exe "$INSTDIR\LanGuard.exe"'
 SectionEnd
 
 Section "Uninstall"

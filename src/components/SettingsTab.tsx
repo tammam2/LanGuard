@@ -6,6 +6,7 @@ import { api } from "../api";
 import type { AppSettings, AppSnapshot, PeerInfo } from "../types";
 import type { ToastKind } from "../utils/uiTypes";
 import { TvBoxSettingsView } from "./TvBoxSettingsView";
+import { SettingsTransferSection } from "./SettingsTransferSection";
 
 interface SettingsTabProps {
   snap: AppSnapshot | null;
@@ -302,6 +303,13 @@ export function SettingsTab({
         </div>
       </div>
 
+      <SettingsTransferSection
+        snap={snap}
+        settingsDraft={settingsDraft}
+        setSettingsDraft={setSettingsDraft}
+        onCopyText={onCopyText}
+      />
+
       {/* TV Box App Sub-View Entry */}
       <button
         onClick={() => setShowTvBoxView(true)}
@@ -325,7 +333,7 @@ export function SettingsTab({
           <div className="text-xs text-slate-400 mt-0.5">
             {snap?.update?.error
               ? snap.update.error
-              : snap?.update?.status_msg ?? "Current version: v2.0.5"}
+              : snap?.update?.status_msg ?? "Current version: v2.1.1"}
           </div>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -353,7 +361,7 @@ export function SettingsTab({
       </div>
 
       <div className="pt-2 text-center text-[11px] text-slate-500/70 select-none">
-        LanGuard v2.0.5 • by Tammam Jahjah
+        LanGuard v2.1.1 • by Tammam Jahjah
       </div>
     </div>
   );

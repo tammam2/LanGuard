@@ -8,9 +8,10 @@ use crate::models::{ActiveGameServer, PeerInfo, UiEvent};
 use crate::state::AppState;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Serialize, Deserialize)]
 struct DiscoveryBeacon {
@@ -23,6 +24,19 @@ struct DiscoveryBeacon {
     version: String,
     #[serde(default)]
     device_type: Option<String>,
+    #[serde(default)]
+    tls_port: Option<u16>,
+    #[serde(default)]
+    cert_fingerprint: Option<String>,
+}
+
+fn fnv1a_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 async fn prune_stale_peers(state: &AppState, max_age_secs: i64) -> bool {
@@ -31,6 +45,33 @@ async fn prune_stale_peers(state: &AppState, max_age_secs: i64) -> bool {
     let now = Utc::now().timestamp();
     s.peers.retain(|_, p| now - p.last_seen_unix < max_age_secs);
     s.peers.len() != before
+}
+
+async fn build_beacon(state: &AppState) -> (DiscoveryBeacon, String, u8) {
+    let (tls_port, cert_fingerprint) = match state.tls_identity.as_ref() {
+        Some(id) => (
+            Some(crate::lan_tls::TLS_DROP_PORT),
+            Some(id.fingerprint.clone()),
+        ),
+        None => (None, None),
+    };
+    let s = state.inner.read().await;
+    (
+        DiscoveryBeacon {
+            peer_id: s.peer_id.clone(),
+            username: s.username.clone(),
+            hostname: s.hostname.clone(),
+            local_ip: s.local_ip.clone(),
+            data_blocked: s.data_blocker_active,
+            active_games: s.active_games.clone(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            device_type: Some("desktop".to_string()),
+            tls_port,
+            cert_fingerprint,
+        },
+        s.local_ip.clone(),
+        s.subnet_prefix,
+    )
 }
 
 /// Send a lightweight UDP transfer control signal ("pause" | "resume" | "cancel") directly to peer_ip:45454.
@@ -55,27 +96,26 @@ pub async fn send_transfer_control(peer_ip: &str, transfer_id: &str, action: &st
     let _ = sock.send_to(&payload, dest).await;
 }
 
+/// Send one unicast discovery beacon directly to a peer IP (fixes asymmetric broadcast drops).
+async fn send_discovery_beacon_to(state: &AppState, target_ip: Ipv4Addr) {
+    let (beacon, bind_ip_str, _) = build_beacon(state).await;
+    let Ok(payload) = serde_json::to_vec(&beacon) else {
+        return;
+    };
+    let bind_ip = bind_ip_str
+        .parse::<Ipv4Addr>()
+        .unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let Ok(sock) = create_reusable_udp(bind_ip, 0) else {
+        return;
+    };
+    let dest = SocketAddr::new(IpAddr::V4(target_ip), DISCOVERY_PORT);
+    let _ = sock.send_to(&payload, dest).await;
+}
+
 /// Send one discovery beacon directly out of the selected physical LAN IP
 /// to its directed subnet broadcast address (bypassing Radmin / ProtonVPN).
 pub async fn send_discovery_beacon_once(state: &AppState) {
-    let (beacon, bind_ip_str, prefix) = {
-        let s = state.inner.read().await;
-        (
-            DiscoveryBeacon {
-                peer_id: s.peer_id.clone(),
-                username: s.username.clone(),
-                hostname: s.hostname.clone(),
-                local_ip: s.local_ip.clone(),
-                data_blocked: s.data_blocker_active,
-                active_games: s.active_games.clone(),
-                version: "1.1.0".to_string(),
-                device_type: Some("desktop".to_string()),
-            },
-            s.local_ip.clone(),
-            s.subnet_prefix,
-        )
-    };
-
+    let (beacon, bind_ip_str, prefix) = build_beacon(state).await;
     let Ok(payload) = serde_json::to_vec(&beacon) else {
         return;
     };
@@ -108,22 +148,31 @@ pub async fn refresh_lobby_now(state: &AppState) {
 
 fn spawn_discovery_task(state: AppState) {
     tokio::spawn(async move {
-        let _ = refresh_adapters_in_state(&state).await;
+        loop {
+            let _ = refresh_adapters_in_state(&state).await;
 
-        let recv_sock = match create_reusable_udp(Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT) {
-            Ok(s) => Arc::new(s),
-            Err(_) => return,
-        };
+            let recv_sock = match create_reusable_udp(Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT) {
+                Ok(s) => Arc::new(s),
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    continue;
+                }
+            };
 
-        let recv_state = state.clone();
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 8192];
-            loop {
-                if let Ok((len, src)) = recv_sock.recv_from(&mut buf).await {
+            let recv_state = state.clone();
+            let recv_handle = tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let mut last_echoed: HashMap<String, Instant> = HashMap::new();
+                loop {
+                    let Ok((len, src)) = recv_sock.recv_from(&mut buf).await else {
+                        break;
+                    };
                     if let Ok(ctrl) = serde_json::from_slice::<TransferControlPacket>(&buf[..len]) {
                         if ctrl.kind == "xfer_ctrl" {
+                            let src_ip = src.ip().to_string();
                             crate::file_drop::handle_peer_control(
                                 &recv_state,
+                                &src_ip,
                                 &ctrl.transfer_id,
                                 &ctrl.action,
                             )
@@ -132,12 +181,12 @@ fn spawn_discovery_task(state: AppState) {
                         }
                     }
                     if let Ok(beacon) = serde_json::from_slice::<DiscoveryBeacon>(&buf[..len]) {
-                        let changed = {
+                        let peer_id_echo = beacon.peer_id.clone();
+                        let (changed, is_new) = {
                             let mut s = recv_state.inner.write().await;
                             if beacon.peer_id == s.peer_id {
                                 continue;
                             }
-                            // Prefer source IP from actual LAN packet (always real Wi-Fi IP)
                             let ip = src.ip().to_string();
                             let now = Utc::now().timestamp();
                             let device_type = beacon
@@ -164,6 +213,8 @@ fn spawn_discovery_task(state: AppState) {
                                     active_games: beacon.active_games.clone(),
                                     last_seen_unix: now,
                                     device_type: device_type.clone(),
+                                    tls_port: beacon.tls_port,
+                                    cert_fingerprint: beacon.cert_fingerprint.clone(),
                                 });
                             let dirty = is_new
                                 || entry.username != beacon.username
@@ -171,7 +222,9 @@ fn spawn_discovery_task(state: AppState) {
                                 || entry.ip != ip
                                 || entry.data_blocked != beacon.data_blocked
                                 || entry.active_games != beacon.active_games
-                                || entry.device_type != device_type;
+                                || entry.device_type != device_type
+                                || entry.tls_port != beacon.tls_port
+                                || entry.cert_fingerprint != beacon.cert_fingerprint;
                             entry.username = beacon.username;
                             entry.hostname = beacon.hostname;
                             entry.ip = ip;
@@ -179,28 +232,50 @@ fn spawn_discovery_task(state: AppState) {
                             entry.active_games = beacon.active_games;
                             entry.last_seen_unix = now;
                             entry.device_type = device_type;
-                            dirty
+                            entry.tls_port = beacon.tls_port;
+                            entry.cert_fingerprint = beacon.cert_fingerprint;
+                            (dirty, is_new)
                         };
                         if changed {
                             recv_state.emit_ui(UiEvent::StateChanged);
                         }
+                        let needs_echo = is_new
+                            || last_echoed
+                                .get(&peer_id_echo)
+                                .map(|t| t.elapsed() >= Duration::from_secs(5))
+                                .unwrap_or(true);
+                        if needs_echo {
+                            if let IpAddr::V4(src_v4) = src.ip() {
+                                if last_echoed.len() > 256 {
+                                    last_echoed.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+                                }
+                                last_echoed.insert(peer_id_echo, Instant::now());
+                                send_discovery_beacon_to(&recv_state, src_v4).await;
+                            }
+                        }
                     }
                 }
-            }
-        });
+            });
 
-        let mut tick_count: u64 = 0;
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
-        loop {
-            interval.tick().await;
-            tick_count += 1;
-            if tick_count % 5 == 0 {
-                let _ = refresh_adapters_in_state(&state).await;
+            let mut tick_count: u64 = 0;
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            loop {
+                interval.tick().await;
+                if recv_handle.is_finished() {
+                    break;
+                }
+                tick_count += 1;
+                if tick_count % 5 == 0 {
+                    let _ = refresh_adapters_in_state(&state).await;
+                }
+                if prune_stale_peers(&state, 12).await {
+                    state.emit_ui(UiEvent::StateChanged);
+                }
+                send_discovery_beacon_once(&state).await;
             }
-            if prune_stale_peers(&state, 12).await {
-                state.emit_ui(UiEvent::StateChanged);
-            }
-            send_discovery_beacon_once(&state).await;
+
+            recv_handle.abort();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
         }
     });
 }
@@ -216,20 +291,45 @@ fn spawn_broadcast_relay(state: AppState) {
                     Err(_) => return,
                 };
                 let mut buf = vec![0u8; 2048];
+                let mut seen: HashMap<(u16, u64), Instant> = HashMap::new();
+                let mut window_start = Instant::now();
+                let mut sent_in_window: u32 = 0;
                 loop {
-                    if let Ok((len, src)) = sock.recv_from(&mut buf).await {
-                        let (enabled, my_ip, prefix) = {
-                            let s = st_c.inner.read().await;
-                            (s.broadcast_relay_active, s.local_ip.clone(), s.subnet_prefix)
-                        };
-                        if !enabled || src.ip().to_string() == my_ip {
-                            continue;
-                        }
-                        let dest_ip = compute_subnet_broadcast(&my_ip, prefix)
-                            .unwrap_or(Ipv4Addr::BROADCAST);
-                        let bcast = SocketAddr::new(IpAddr::V4(dest_ip), port);
-                        let _ = sock.send_to(&buf[..len], bcast).await;
+                    let Ok((len, src)) = sock.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let (enabled, my_ip, prefix) = {
+                        let s = st_c.inner.read().await;
+                        (s.broadcast_relay_active, s.local_ip.clone(), s.subnet_prefix)
+                    };
+                    if !enabled || src.ip().to_string() == my_ip {
+                        continue;
                     }
+                    let now = Instant::now();
+                    if seen.len() > 256 {
+                        seen.retain(|_, t| now.duration_since(*t) < Duration::from_millis(1500));
+                    }
+                    let key = (port, fnv1a_hash(&buf[..len]));
+                    if seen
+                        .get(&key)
+                        .map(|t| now.duration_since(*t) < Duration::from_millis(1500))
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    if now.duration_since(window_start) >= Duration::from_secs(1) {
+                        window_start = now;
+                        sent_in_window = 0;
+                    }
+                    if sent_in_window >= 20 {
+                        continue;
+                    }
+                    seen.insert(key, now);
+                    sent_in_window += 1;
+                    let dest_ip =
+                        compute_subnet_broadcast(&my_ip, prefix).unwrap_or(Ipv4Addr::BROADCAST);
+                    let bcast = SocketAddr::new(IpAddr::V4(dest_ip), port);
+                    let _ = sock.send_to(&buf[..len], bcast).await;
                 }
             });
         }

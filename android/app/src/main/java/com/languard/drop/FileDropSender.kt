@@ -15,7 +15,8 @@ internal class FileDropSender(
     private val context: Context,
     private val settingsStore: SettingsStore,
     private val storage: FileDropStorage,
-    private val state: FileDropState
+    private val state: FileDropState,
+    private val peerLookup: (ip: String) -> PeerDevice?
 ) {
     suspend fun sendText(peerIp: String, peerName: String, text: String) = withContext(Dispatchers.IO) {
         val trimmed = text.trim()
@@ -42,7 +43,8 @@ internal class FileDropSender(
         state.upsertTransfer(item)
 
         try {
-            FileDropProtocol.openSocket(peerIp).use { socket ->
+            val peer = peerLookup(peerIp)
+            FileDropProtocol.openTransferSocket(peerIp, peer, settingsStore.current).use { socket ->
                 val out = BufferedOutputStream(socket.getOutputStream(), FileDropProtocol.CHUNK_SIZE)
                 val header = FileDropProtocol.buildHeaderJson(
                     transferId = transferId,
@@ -125,8 +127,15 @@ internal class FileDropSender(
         state.upsertTransfer(item)
 
         try {
+            val settings = settingsStore.current
             val fileSha256 = storage.computeUriSha256(uri)
-            FileDropProtocol.openSocket(peerIp).use { socket ->
+            val wantCompression = if (settings.compressionMode == "auto" && FileDropCompress.shouldCompressFilename(filename)) {
+                "deflate"
+            } else {
+                null
+            }
+            val peer = peerLookup(peerIp)
+            FileDropProtocol.openTransferSocket(peerIp, peer, settings).use { socket ->
                 state.activeSockets[transferId] = socket
                 val out = BufferedOutputStream(socket.getOutputStream(), FileDropProtocol.CHUNK_SIZE)
                 val header = FileDropProtocol.buildHeaderJson(
@@ -135,11 +144,12 @@ internal class FileDropSender(
                     filename = filename,
                     size = totalSize,
                     fileCount = 1L,
-                    senderName = settingsStore.current.deviceName,
+                    senderName = settings.deviceName,
                     batchId = batchId,
                     batchTotal = batchTotal,
                     sha256 = fileSha256,
-                    isRetry = isRetry
+                    isRetry = isRetry,
+                    compression = wantCompression
                 )
                 out.write(header)
                 out.flush()
@@ -147,8 +157,8 @@ internal class FileDropSender(
                 item = item.copy(status = "waiting_approval")
                 state.upsertTransfer(item)
 
-                val (accepted, resumeOffsetRaw) = FileDropProtocol.waitForReceiverAckWithOffset(socket)
-                if (!accepted) {
+                val ack = FileDropProtocol.waitForReceiverAckInfo(socket)
+                if (!ack.accepted) {
                     state.upsertTransfer(
                         item.copy(
                             status = if (cancelFlag.get()) "cancelled" else "rejected",
@@ -159,7 +169,9 @@ internal class FileDropSender(
                     return@withContext
                 }
 
-                val resumeOffset = resumeOffsetRaw.coerceIn(0L, totalSize)
+                val resumeOffset = ack.resumeOffset.coerceIn(0L, totalSize)
+                val useDeflate = resumeOffset == 0L && ack.compression == "deflate"
+                val throttle = FileDropProtocol.TokenBucketThrottle(settings.maxTransferMbps)
                 item = item.copy(status = "transferring", bytesTransferred = resumeOffset, paused = false)
                 state.upsertTransfer(item)
 
@@ -168,23 +180,38 @@ internal class FileDropSender(
                     ?: throw IllegalStateException("Cannot read selected file")
                 val sent = input.use { stream ->
                     FileDropProtocol.skipBytes(stream, resumeOffset, buf)
-                    FileDropProtocol.copyStreamWithProgress(
-                        input = stream,
-                        output = out,
-                        cancelFlag = cancelFlag,
-                        pauseFlag = pauseFlag,
-                        initialBytes = resumeOffset,
-                        totalForEta = (totalSize - resumeOffset).coerceAtLeast(1L),
-                        buf = buf
-                    ) { bytes, spd, eta ->
-                        item = item.copy(
-                            bytesTransferred = bytes,
-                            speedBps = spd,
-                            etaSecs = eta,
-                            paused = false,
-                            status = "transferring"
-                        )
-                        state.upsertTransfer(item)
+                    if (useDeflate) {
+                        val dos = FileDropCompress.wrapDeflateOutput(out)
+                        val count = FileDropProtocol.copyStreamWithProgress(
+                            input = stream,
+                            output = dos,
+                            cancelFlag = cancelFlag,
+                            pauseFlag = pauseFlag,
+                            initialBytes = 0L,
+                            totalForEta = totalSize.coerceAtLeast(1L),
+                            throttle = throttle,
+                            buf = buf
+                        ) { bytes, spd, eta ->
+                            item = item.copy(bytesTransferred = bytes, speedBps = spd, etaSecs = eta, paused = false, status = "transferring")
+                            state.upsertTransfer(item)
+                        }
+                        dos.finish()
+                        dos.flush()
+                        count
+                    } else {
+                        FileDropProtocol.copyStreamWithProgress(
+                            input = stream,
+                            output = out,
+                            cancelFlag = cancelFlag,
+                            pauseFlag = pauseFlag,
+                            initialBytes = resumeOffset,
+                            totalForEta = (totalSize - resumeOffset).coerceAtLeast(1L),
+                            throttle = throttle,
+                            buf = buf
+                        ) { bytes, spd, eta ->
+                            item = item.copy(bytesTransferred = bytes, speedBps = spd, etaSecs = eta, paused = false, status = "transferring")
+                            state.upsertTransfer(item)
+                        }
                     }
                 }
                 out.flush()
@@ -197,7 +224,7 @@ internal class FileDropSender(
                     etaSecs = null,
                     paused = false,
                     canRetry = cancelled,
-                    sha256Verified = if (!cancelled && fileSha256 != null) true else null,
+                    sha256Verified = null,
                     status = if (cancelled) "cancelled" else "completed"
                 )
                 state.upsertTransfer(item)

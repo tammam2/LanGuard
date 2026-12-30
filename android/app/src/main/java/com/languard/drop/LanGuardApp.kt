@@ -35,9 +35,21 @@ class LanGuardApp : Application() {
     override fun onCreate() {
         super.onCreate()
         settingsStore = SettingsStore(this)
-        discovery = LanDiscoveryEngine(this, appScope) { settingsStore.current.deviceName }
-        fileDrop = FileDropEngine(this, appScope, settingsStore)
-        discovery.onTransferControl = { tid, act -> fileDrop.onPeerControl(tid, act) }
+        LanTlsManager.getOrInit(this)
+        discovery = LanDiscoveryEngine(
+            context = this,
+            scope = appScope,
+            deviceNameProvider = { settingsStore.current.deviceName },
+            tlsPortProvider = { if (LanTlsManager.fingerprint != null) LanTlsManager.TLS_DROP_PORT else null },
+            certFingerprintProvider = { LanTlsManager.fingerprint }
+        )
+        fileDrop = FileDropEngine(
+            context = this,
+            scope = appScope,
+            settingsStore = settingsStore,
+            peerLookup = { ip -> discovery.peers.value.firstOrNull { it.ip == ip.trim() } }
+        )
+        discovery.onTransferControl = { senderIp, tid, act -> fileDrop.onPeerControl(senderIp, tid, act) }
         fileDrop.sendControlCallback = { ip, tid, act -> discovery.sendTransferControl(ip, tid, act) }
         selfShare = SelfShareServer(this, appScope)
     }

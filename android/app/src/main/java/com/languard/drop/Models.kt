@@ -12,7 +12,9 @@ data class PeerDevice(
     val ip: String,
     val pingMs: Long? = null,
     val lastSeenMs: Long = System.currentTimeMillis(),
-    val deviceType: String = "phone"
+    val deviceType: String = "phone",
+    val tlsPort: Int? = null,
+    val certFingerprint: String? = null
 )
 
 fun PeerDevice.isTv(): Boolean = deviceType.equals("tv", ignoreCase = true)

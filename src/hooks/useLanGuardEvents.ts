@@ -3,9 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api } from "../api";
 import type {
-  AppSnapshot,
   BlockedAppEvent,
-  FileTransferProgress,
   LanHealthReport,
   PendingIncomingTransfer,
 } from "../types";
@@ -15,9 +13,7 @@ import type { TabId, ToastKind } from "../utils/uiTypes";
 interface UseLanGuardEventsOptions {
   refreshAll: () => Promise<void>;
   notify: (text: string, kind?: ToastKind) => void;
-  setSnap: (snap: AppSnapshot) => void;
   setHealth: (health: LanHealthReport) => void;
-  setTransfers: (transfers: FileTransferProgress[]) => void;
   setSmartAuthPrompt: (ev: BlockedAppEvent | null) => void;
   setIsDragging: (dragging: boolean) => void;
   setDropPaths: (paths: string[]) => void;
@@ -119,26 +115,6 @@ export function useLanGuardEvents(options: UseLanGuardEventsOptions) {
       }),
       listen<BlockedAppEvent>("languard://smart-auth", (ev) => {
         optionsRef.current.setSmartAuthPrompt(ev.payload);
-      }),
-      listen<BlockedAppEvent>("smart-auth-detected", (ev) => {
-        optionsRef.current.setSmartAuthPrompt(ev.payload);
-      }),
-      listen<string>("failsafe-triggered", (ev) => {
-        optionsRef.current.notify(ev.payload, "warn");
-        optionsRef.current.refreshAll();
-      }),
-      listen<FileTransferProgress>("file-transfer-progress", () => {
-        api.getTransfers().then((t) => optionsRef.current.setTransfers(t)).catch(() => {});
-      }),
-      listen<PendingIncomingTransfer>("incoming-transfer-request", () => {
-        api.getAppSnapshot().then((s) => optionsRef.current.setSnap(s)).catch(() => {});
-      }),
-      listen("incoming-transfer-updated", () => {
-        api.getAppSnapshot().then((s) => optionsRef.current.setSnap(s)).catch(() => {});
-      }),
-      listen<string[]>("native-files-dropped", (ev) => {
-        optionsRef.current.setIsDragging(false);
-        handleReadyPaths(ev.payload, false);
       }),
     ];
 

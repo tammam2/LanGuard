@@ -25,7 +25,7 @@ export function FooterBar({ traffic }: { traffic?: TrafficStats }) {
       <div className="flex items-center gap-3 text-slate-400">
         <span className="text-emerald-400">● Safety Switch: Active</span>
         <span className="text-slate-500/70 select-none">by Tammam Jahjah</span>
-        <span>v2.0.5</span>
+        <span>v2.1.1</span>
       </div>
     </footer>
   );

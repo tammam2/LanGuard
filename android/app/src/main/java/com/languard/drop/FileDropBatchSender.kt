@@ -15,7 +15,8 @@ internal class FileDropBatchSender(
     private val context: Context,
     private val settingsStore: SettingsStore,
     private val storage: FileDropStorage,
-    private val state: FileDropState
+    private val state: FileDropState,
+    private val peerLookup: (ip: String) -> PeerDevice?
 ) {
     suspend fun sendFolderTree(peerIp: String, peerName: String, treeUri: Uri) = withContext(Dispatchers.IO) {
         val rootDoc = DocumentFile.fromTreeUri(context, treeUri) ?: return@withContext
@@ -47,7 +48,12 @@ internal class FileDropBatchSender(
         state.upsertTransfer(item)
 
         try {
-            FileDropProtocol.openSocket(peerIp).use { socket ->
+            val settings = settingsStore.current
+            val wantCompression = if (settings.compressionMode == "auto") "deflate" else null
+            val manifest = entries.map { it.relPath to it.size }
+            val peer = peerLookup(peerIp)
+
+            FileDropProtocol.openTransferSocket(peerIp, peer, settings).use { socket ->
                 state.activeSockets[transferId] = socket
                 val out = BufferedOutputStream(socket.getOutputStream(), FileDropProtocol.CHUNK_SIZE)
                 val header = FileDropProtocol.buildHeaderJson(
@@ -56,7 +62,9 @@ internal class FileDropBatchSender(
                     filename = folderName,
                     size = totalBytes,
                     fileCount = totalFiles,
-                    senderName = settingsStore.current.deviceName
+                    senderName = settings.deviceName,
+                    compression = wantCompression,
+                    folderManifest = manifest
                 )
                 out.write(header)
                 out.flush()
@@ -64,7 +72,8 @@ internal class FileDropBatchSender(
                 item = item.copy(status = "waiting_approval")
                 state.upsertTransfer(item)
 
-                if (!FileDropProtocol.waitForReceiverAck(socket)) {
+                val ack = FileDropProtocol.waitForReceiverAckInfo(socket)
+                if (!ack.accepted) {
                     state.upsertTransfer(
                         item.copy(
                             status = if (cancelFlag.get()) "cancelled" else "rejected",
@@ -74,46 +83,68 @@ internal class FileDropBatchSender(
                     return@withContext
                 }
 
+                val useDeflate = ack.compression == "deflate"
+                val skipSet = ack.skipFiles
+                val throttle = FileDropProtocol.TokenBucketThrottle(settings.maxTransferMbps)
                 item = item.copy(status = "transferring")
                 state.upsertTransfer(item)
 
                 val buf = ByteArray(FileDropProtocol.CHUNK_SIZE)
                 var sentTotal = 0L
+                var filesSent = 0L
                 val startedMs = System.currentTimeMillis()
                 var lastUiUpdate = 0L
 
-                entries.forEachIndexed { idx, entry ->
-                    if (cancelFlag.get()) return@forEachIndexed
-                    out.write(FileDropProtocol.buildFolderEntryJson(entry.relPath, entry.size))
+                entries.forEach { entry ->
+                    if (cancelFlag.get()) return@forEach
+                    if (entry.relPath in skipSet) {
+                        sentTotal += entry.size
+                        filesSent += 1L
+                        return@forEach
+                    }
 
-                    context.contentResolver.openInputStream(entry.uri)?.use { stream ->
-                        var rem = entry.size
-                        while (rem > 0) {
-                            if (cancelFlag.get()) break
-                            val toRead = minOf(rem, buf.size.toLong()).toInt()
-                            val n = stream.read(buf, 0, toRead)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                            rem -= n
-                            sentTotal += n
-                            val now = System.currentTimeMillis()
-                            if (now - lastUiUpdate > FileDropProtocol.UI_THROTTLE_MS) {
-                                lastUiUpdate = now
-                                val (spd, eta) = FileDropProtocol.calcSpeedAndEta(startedMs, sentTotal, totalBytes)
-                                item = item.copy(
-                                    bytesTransferred = sentTotal,
-                                    speedBps = spd,
-                                    etaSecs = eta
-                                )
-                                state.upsertTransfer(item)
+                    val compressedBytes = if (useDeflate && FileDropCompress.shouldCompressFilename(entry.relPath)) {
+                        context.contentResolver.openInputStream(entry.uri)?.use { stream ->
+                            FileDropCompress.compressSmallEntryIfSmaller(stream, entry.size)
+                        }
+                    } else null
+
+                    if (compressedBytes != null) {
+                        out.write(FileDropProtocol.buildFolderEntryJson(entry.relPath, entry.size, compressedBytes.size.toLong()))
+                        var off = 0
+                        while (off < compressedBytes.size && !cancelFlag.get()) {
+                            val chunk = minOf(buf.size, compressedBytes.size - off)
+                            out.write(compressedBytes, off, chunk)
+                            throttle.consume(chunk)
+                            off += chunk
+                        }
+                        sentTotal += entry.size
+                    } else {
+                        out.write(FileDropProtocol.buildFolderEntryJson(entry.relPath, entry.size))
+                        context.contentResolver.openInputStream(entry.uri)?.use { stream ->
+                            var rem = entry.size
+                            while (rem > 0) {
+                                if (cancelFlag.get()) break
+                                val toRead = minOf(rem, buf.size.toLong()).toInt()
+                                val n = stream.read(buf, 0, toRead)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                                throttle.consume(n)
+                                rem -= n
+                                sentTotal += n
+                                val now = System.currentTimeMillis()
+                                if (now - lastUiUpdate > FileDropProtocol.UI_THROTTLE_MS) {
+                                    lastUiUpdate = now
+                                    val (spd, eta) = FileDropProtocol.calcSpeedAndEta(startedMs, sentTotal, totalBytes)
+                                    item = item.copy(bytesTransferred = sentTotal, filesTransferred = filesSent, speedBps = spd, etaSecs = eta)
+                                    state.upsertTransfer(item)
+                                }
                             }
                         }
                     }
-                    item = item.copy(
-                        bytesTransferred = sentTotal,
-                        filesTransferred = (idx + 1).toLong()
-                    )
-                    if ((idx + 1) % 3 == 0 || idx + 1 == entries.size) {
+                    filesSent += 1L
+                    item = item.copy(bytesTransferred = sentTotal, filesTransferred = filesSent)
+                    if (filesSent % 3L == 0L || filesSent == totalFiles) {
                         state.upsertTransfer(item)
                     }
                 }
@@ -180,6 +211,7 @@ internal class FileDropBatchSender(
                 fileToSend = tempBundle
             }
 
+            val settings = settingsStore.current
             val totalSize = fileToSend.length()
             var item = TransferItem(
                 transferId = transferId,
@@ -198,7 +230,8 @@ internal class FileDropBatchSender(
             )
             state.upsertTransfer(item)
 
-            FileDropProtocol.openSocket(peerIp).use { socket ->
+            val peer = peerLookup(peerIp)
+            FileDropProtocol.openTransferSocket(peerIp, peer, settings).use { socket ->
                 state.activeSockets[transferId] = socket
                 val out = BufferedOutputStream(socket.getOutputStream(), FileDropProtocol.CHUNK_SIZE)
                 val header = FileDropProtocol.buildHeaderJson(
@@ -207,7 +240,7 @@ internal class FileDropBatchSender(
                     filename = sendName,
                     size = totalSize,
                     fileCount = 1L,
-                    senderName = settingsStore.current.deviceName,
+                    senderName = settings.deviceName,
                     batchId = batchId,
                     batchTotal = batchTotal
                 )
@@ -227,6 +260,7 @@ internal class FileDropBatchSender(
                     return@withContext
                 }
 
+                val throttle = FileDropProtocol.TokenBucketThrottle(settings.maxTransferMbps)
                 item = item.copy(status = "transferring")
                 state.upsertTransfer(item)
 
@@ -235,13 +269,10 @@ internal class FileDropBatchSender(
                         input = fis,
                         output = out,
                         cancelFlag = cancelFlag,
-                        totalForEta = totalSize
+                        totalForEta = totalSize,
+                        throttle = throttle
                     ) { bytes, spd, eta ->
-                        item = item.copy(
-                            bytesTransferred = bytes,
-                            speedBps = spd,
-                            etaSecs = eta
-                        )
+                        item = item.copy(bytesTransferred = bytes, speedBps = spd, etaSecs = eta)
                         state.upsertTransfer(item)
                     }
                 }
@@ -251,6 +282,7 @@ internal class FileDropBatchSender(
                     filesTransferred = if (cancelFlag.get()) 0 else 1,
                     speedBps = 0,
                     etaSecs = null,
+                    sha256Verified = null,
                     status = if (cancelFlag.get()) "cancelled" else "completed"
                 )
                 state.upsertTransfer(item)

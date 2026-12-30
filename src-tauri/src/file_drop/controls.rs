@@ -2,7 +2,7 @@ use crate::models::{FileTransferProgress, UiEvent};
 use crate::state::AppState;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) async fn register_transfer_controls(
     state: &AppState,
@@ -50,8 +50,20 @@ fn apply_pause_state(t: &mut FileTransferProgress, paused: bool) {
 }
 
 /// Handle a UDP transfer control signal ("pause" | "resume" | "cancel") sent by the remote peer.
-/// Note: "pause" sets read-only `peer_paused` so this device displays "Paused by peer" without allowing Resume.
-pub async fn handle_peer_control(state: &AppState, transfer_id: &str, action: &str) {
+/// Rejects spoofed signals whose `src_ip` does not match the transfer's recorded `peer_ip`.
+pub async fn handle_peer_control(state: &AppState, src_ip: &str, transfer_id: &str, action: &str) {
+    let ip_mismatch = {
+        let s = state.inner.read().await;
+        s.transfers
+            .iter()
+            .find(|t| t.transfer_id == transfer_id)
+            .map(|t| t.peer_ip != src_ip)
+            .unwrap_or(false)
+    };
+    if ip_mismatch {
+        return;
+    }
+
     match action {
         "pause" => {
             let mut s = state.inner.write().await;
@@ -111,20 +123,25 @@ pub async fn toggle_pause_transfer(state: &AppState, transfer_id: &str) -> bool 
     false
 }
 
-/// Wait while paused, returning `true` if cancelled while paused.
+/// Wait while paused, accumulating paused duration into `paused_total`.
+/// Returns `true` if cancelled while paused.
 pub(super) async fn wait_if_paused(
     state: &AppState,
     transfer_id: &str,
     pause_flag: &AtomicBool,
     cancel_flag: &AtomicBool,
+    paused_total: &mut Duration,
 ) -> bool {
-    let mut marked = false;
+    let mut pause_started: Option<Instant> = None;
     while pause_flag.load(Ordering::Relaxed) {
         if cancel_flag.load(Ordering::Relaxed) {
+            if let Some(ps) = pause_started {
+                *paused_total += ps.elapsed();
+            }
             return true;
         }
-        if !marked {
-            marked = true;
+        if pause_started.is_none() {
+            pause_started = Some(Instant::now());
             let mut s = state.inner.write().await;
             if let Some(t) = s.transfers.iter_mut().find(|t| t.transfer_id == transfer_id) {
                 apply_pause_state(t, true);
@@ -134,7 +151,8 @@ pub(super) async fn wait_if_paused(
         }
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
-    if marked {
+    if let Some(ps) = pause_started {
+        *paused_total += ps.elapsed();
         let mut s = state.inner.write().await;
         if let Some(t) = s.transfers.iter_mut().find(|t| t.transfer_id == transfer_id) {
             apply_pause_state(t, false);
